@@ -19,6 +19,15 @@ logger = get_logger("larixite.struct")
 rng = Random()
 
 
+def site_has_element(site: Site, symbol: str) -> bool:
+    """True if the element `symbol` is one of the species on `site`
+
+    Exact match on the element symbol (oxidation states ignored), so that
+    e.g. 'C' does not match a 'Co' site.
+    """
+    return symbol in [sp.symbol for sp in site.species]
+
+
 def site_label(site: Site) -> str:
     """
     return a string label for a pymatgen Site object,
@@ -81,7 +90,7 @@ class XasStructure:
             logger.error(idxerr)
             raise IndexError(idxerr)
         #: check absorber symbol is on selected site
-        if self.absorber.symbol not in site.species_string:
+        if not site_has_element(site, self.absorber.symbol):
             errmsg = f"Absorber {self.absorber.symbol} not in site {site.species_string} -> cannot set absorber_idx"
             logger.error(errmsg)
             raise IndexError(errmsg)
@@ -183,9 +192,10 @@ class XasStructure:
         if elem.Z not in zelems:
             logger.debug(f"Element {elem.name} not in site {site}")
             return 1
-        ats_occ = site.species_string.split(",")
-        at_occ = [at for at in ats_occ if elem.name in at][0]
-        return float(at_occ.split(":")[1])
+        #: first species of that element (e.g. 'Fe2+' on a 'Fe2+:0.5, Fe3+:0.5' site)
+        return float(
+            next(occ for sp, occ in site.species.items() if sp.symbol == elem.symbol)
+        )
 
     def get_idx_in_struct(self, atom_coords):
         """Get the index corresponding to the given atomic coordinates (cartesian)"""
@@ -202,7 +212,7 @@ class XasStructure:
         absorber_indexes = []
         for sites in self.equivalent_sites:
             site = sites[0]
-            if self.absorber.symbol in site.species_string:
+            if site_has_element(site, self.absorber.symbol):
                 occupancy = self.get_occupancy(site)
                 site_index = self.get_idx_in_struct(site.coords)
                 if occupancy != 1:
@@ -226,7 +236,7 @@ class XasStructure:
 
         .. note::
 
-            content of the lists: (i, site, site_index_in_struct, site_occupancy, len(sites), self.wyckoff_symbols[i], species_string)
+            content of the lists: (i, site, site_index_in_struct, site_occupancy, len(sites), self.wyckoff_symbols[i])
 
         """
         self.unique_sites = []
@@ -248,7 +258,7 @@ class XasStructure:
             self.unique_sites.append(site_tuple)
             for site in sites:
                 self.unique_map[site_label(site)] = idx + 1
-            if absname in site.species_string:
+            if site_has_element(sites[0], absname):
                 self.absorber_sites.append(site_tuple)
 
         if len(self.absorber_sites) == 0:

@@ -133,9 +133,11 @@ class CIF_Cluster():
 
            struct.sites:   list of all sites as parsed by pymatgen
            site_labels:    list of site labels
-           unique_sites:   list of (site[0], wyckoff sym) for unique xtal sites
-           unique_map:     mapping of all site_labels to unique_site index
-           absorber_sites: list of unique sites with absorber
+           unique_sites:   list of (site[0], nsites, wyckoff sym) for unique xtal sites
+           unique_map:     mapping of all site_labels to unique_site index (starting at 1)
+           absorber_sites: list of unique_site indexes (starting at 1) with absorber
+           atom_sites:     dict of element -> list of unique_site indexes (starting at 1)
+           atom_site_labels: dict of element -> list of site labels
 
         """
         # get equivalent sites, mapping of all sites to unique sites,
@@ -160,8 +162,8 @@ class CIF_Cluster():
             self.unique_sites.append((sites[0], len(sites), wyckoff_symbols[i]))
             for site in sites:
                 self.unique_map[site_label(site)] = (i+1)
-            if absorber in site.species_string:
-                self.absorber_sites.append(i)
+            if absorber in [sp.symbol for sp in sites[0].species]:
+                self.absorber_sites.append(i+1)
 
         self.atom_sites = {}
         self.atom_site_labels = {}
@@ -307,10 +309,20 @@ def cif2feffinp(ciftext, absorber, template=None, edge=None, cluster_size=8.0,
          it will be assigned to be 'K' for absorbers with Z < 58 (Ce, with an
          edge energy < 40 keV), and 'L3' for absorbers with Z >= 58.
       3. for structures with multiple sites for the absorbing atom, the site
-         can be selected by the order in which they are listed in the sites
-         list. This depends on the details of the CIF structure, which can be
-         found with `cif_sites(ciftext)`, starting counting by 1.
-      5. if version8 is False, outputs will be written for Feff6l
+         can be selected by its index in the list of unique crystallographic
+         sites, starting counting by 1. This depends on the details of the CIF
+         structure. The valid indexes and the corresponding site labels for
+         each element can be found with:
+
+           cluster = cif_cluster(ciftext=ciftext, absorber=absorber)
+           cluster.atom_sites[absorber]        # valid `absorber_site` values
+           cluster.atom_site_labels[absorber]  # matching site labels
+
+         or, with the `larixite.struct` API:
+
+           get_structure(filepath, absorber).show_unique_sites()
+
+      4. if version8 is False, outputs will be written for Feff6l
 
     """
     global rng
