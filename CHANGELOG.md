@@ -33,6 +33,9 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 
     - Fix `FdmnesXasInput(optimize=True)` not actually enabling `SCF` in the generated input despite logging "SCF enabled" (regression introduced during the `fdmnes` refactor, caught before release; affects the web app's FDMNES "optimize" option)
     - Restore `from larixite.fdmnes import logger`, broken by the module split (used in `examples/fdmnes_xas_workflow.ipynb`)
+    - Fix `cif2feffinp` docstring referring to a non-existent `cif_sites()` function: it now documents how to list valid `absorber_site` values via `cif_cluster(...).atom_sites` / `.atom_site_labels` or `get_structure(...).show_unique_sites()` (#19)
+    - `CIF_Cluster.absorber_sites` now holds 1-based unique-site indexes, consistent with `atom_sites` and the `absorber_site` argument (was 0-based)
+    - Absorber sites are now matched on the exact element symbol in `CIF_Cluster` and `XasStructure` (`absorber_sites`, `get_absorber_indexes()`, `absorber_idx`, `get_occupancy()`): previously a substring match, so e.g. absorber `C` also selected `Co` sites; new helper `larixite.struct.xas.site_has_element()`
 
 ### Tests
 
