@@ -12,15 +12,18 @@ spectroscopy (XAS, XES, RIXS) from the atomic structures
 
 import hashlib
 import time
+from typing import Any
 import yaml
 from dataclasses import dataclass
 from pathlib import Path
 import os
 import shutil
 import subprocess
-from pymatgen.core import __version__ as pymatgen_version, Element, Molecule
-from larixite.struct import get_structure, get_structure_from_text
+from pymatgen.core import __version__ as pymatgen_version, Element, Molecule, Structure
+from pymatgen.io.cif import CifWriter
+from larixite.struct import get_structure, get_structure_from_text, get_structure_from_pmg
 from larixite.struct.xas import XasStructure
+from larixite.struct.xas_cif import XasStructureCif
 from larixite.utils import get_logger, strict_ascii, isotime, read_textfile
 from larixite.version import __version__ as larixite_version
 
@@ -198,6 +201,40 @@ class FdmnesXasInput:
     def xs(self):
         return self._xs
 
+    def _is_modified(self) -> bool:
+        """`self.xs.is_modified()`, cached during `write_input()`"""
+        cached = getattr(self, "_modified_cache", None)
+        if cached is not None:
+            return cached
+        return self._xs.is_modified()
+
+    def _cif_filename(self) -> str:
+        """Name of the CIF file read by FDMNES (struct_type "cif")
+
+        The source file name if the structure is not modified, otherwise
+        `{fileout_prefix}_struct.cif` (written by `write_input()`)
+        """
+        if self._is_modified():
+            return f"{self.fileout_prefix}_struct.cif"
+        return Path(self._xs.filepath).name
+
+    def _structure_record(self) -> dict:
+        """Record of the structure used, stored in the `structure` key of the params YAML"""
+        modified = self._is_modified()
+        modifications = list(self._xs.modifications)
+        if modified and not modifications:
+            modifications = ["unrecorded modification"]
+        return {
+            "json": f"{self.fileout_prefix}_struct.json",
+            "class": "cif" if isinstance(self._xs, XasStructureCif) else "xyz",
+            "name": self._xs.name,
+            "label": self._xs.label,
+            "frame": self._xs.frame,
+            "absorber_idx": int(self._xs.absorber_idx),
+            "modified": modified,
+            "modifications": modifications,
+        }
+
     def set_radius(self, value: float):
         self.radius = value
         self._xs.radius = value
@@ -357,7 +394,7 @@ class FdmnesXasInput:
             structout.append("Z_absorber")
             structout.append(f"{self.spacer}{self.absorber.Z}")
             structout.append("Cif_file")
-            structout.append(f"{self.spacer}{Path(self._xs.filepath).name}")
+            structout.append(f"{self.spacer}{self._cif_filename()}")
         elif "mol" in struct_type.lower():
             #: build the cluster and map by distance from absorber at (0,0,0)
             mol = self._xs.cluster
@@ -445,10 +482,34 @@ class FdmnesXasInput:
 
         - `{fileout_prefix}.inp`: FDMNES input file
         - `fdmfile.txt`: FDMNES file list
-        - the structure file (copied, CIF only)
+        - `{fileout_prefix}_struct.json`: the structure used (pymatgen JSON), from
+          which `from_yaml()` restores it (see `dump_params()`)
+        - struct_type "cif" only, the CIF file read by FDMNES: the source file
+          (copied) if the structure is not modified, otherwise
+          `{fileout_prefix}_struct.cif` (written from the modified structure)
         - `{fileout_prefix}_params.yaml`: input parameters (see `dump_params()`)
         - `provenance.yaml`: write-once provenance record (see `dump_provenance()`)
         """
+        self._modified_cache = None
+        modified = self._xs.is_modified()
+        if modified and not self._xs.modifications:
+            logger.warning(
+                f"[{self._xs.label}] structure differs from {self._xs.filepath} but no modification is recorded (see `XasStructure.modify()`)"
+            )
+        if not modified and self._xs.modifications:
+            logger.warning(
+                f"[{self._xs.label}] modifications {self._xs.modifications} recorded, but the structure equals {self._xs.filepath}"
+            )
+        self._modified_cache = modified
+        try:
+            return self._write_input(inputtext=inputtext, outdir=outdir)
+        finally:
+            self._modified_cache = None
+
+    def _write_input(
+        self, inputtext: str | None = None, outdir: str | Path | None = None
+    ) -> Path:
+        """See `write_input()`"""
         if inputtext is None:
             inputtext = self.get_input()
         if isinstance(outdir, str):
@@ -466,9 +527,18 @@ class FdmnesXasInput:
             fp.write(f"1\n{fileout_name}\n")
             logger.info(f"written {fp.name}")
         if self.struct_type is not None and "cif" in self.struct_type.lower():
-            src = Path(self._xs.filepath)
-            shutil.copy2(src, jobdir)
-            logger.info(f"copied {src.name} to {jobdir}")
+            if self._is_modified():
+                if not isinstance(self._xs.struct, Structure):
+                    raise AttributeError(
+                        f"[{self._xs.label}] cannot write a CIF file from a {type(self._xs.struct).__name__}"
+                    )
+                cifpath = jobdir / self._cif_filename()
+                CifWriter(self._xs.struct, symprec=0.01, refine_struct=False).write_file(cifpath)
+                logger.info(f"written {cifpath.name} (modified structure)")
+            else:
+                src = Path(self._xs.filepath)
+                shutil.copy2(src, jobdir)
+                logger.info(f"copied {src.name} to {jobdir}")
         self._jobs.append(jobdir)
         _ = self.dump_params(jobdir / f"{self.fileout_prefix}_params.yaml")
         _ = self.dump_provenance(jobdir)
@@ -571,6 +641,10 @@ class FdmnesXasInput:
     def dump_params(self, yamlpath: str | Path | None = None) -> Path:
         """Dump input parameters to a YAML file
 
+        The structure in use is dumped next to the YAML file as pymatgen JSON
+        (`{fileout_prefix}_struct.json`), recorded in the `structure` key with the
+        absorber site and the modifications (see `XasStructure.modify()`).
+
         Parameters
         ----------
         yamlpath : str | Path | None
@@ -626,6 +700,12 @@ class FdmnesXasInput:
         if isinstance(yamlpath, str):
             yamlpath = Path(yamlpath)
 
+        record = self._structure_record()
+        params_dict["structure"] = record
+        jsonpath = yamlpath.parent / record["json"]
+        jsonpath.write_text(self._xs.struct.to(fmt="json"))
+        logger.info(f"written {jsonpath.name}")
+
         with open(yamlpath, "w") as fp:
             yaml.dump(params_dict, fp, default_flow_style=False)
         logger.info(f"written {yamlpath.name}")
@@ -637,8 +717,11 @@ class FdmnesXasInput:
         Called once by `write_input()`; not updated afterwards.
 
         Keys: `schema`, `created` (ISO 8601 local time), `structure_file`,
-        `structure_path`, `structure_sha256` (sha256 of the structure file
-        bytes, None if the structure does not come from an existing file),
+        `structure_path`, `structure_sha256` (the source structure file and the
+        sha256 of its bytes, None if the structure does not come from an
+        existing file), `structure_json`, `structure_json_sha256` (the structure
+        used, see `dump_params()`; None if not written yet), `absorber_idx`,
+        `modified` (structure differs from the source file), `modifications`,
         `code`, `code_version` (None if unknown), `larixite_version`.
 
         Parameters
@@ -660,12 +743,22 @@ class FdmnesXasInput:
             structure_path = str(structpath)
             if structpath.is_file():
                 structure_sha256 = hashlib.sha256(structpath.read_bytes()).hexdigest()
+        record = self._structure_record()
+        jsonpath = jobdir / record["json"]
+        json_sha256 = None
+        if jsonpath.is_file():
+            json_sha256 = hashlib.sha256(jsonpath.read_bytes()).hexdigest()
         prov = {
-            "schema": 1,
+            "schema": 2,
             "created": isotime(sep="T"),
             "structure_file": structure_file,
             "structure_path": structure_path,
             "structure_sha256": structure_sha256,
+            "structure_json": record["json"],
+            "structure_json_sha256": json_sha256,
+            "absorber_idx": record["absorber_idx"],
+            "modified": record["modified"],
+            "modifications": record["modifications"],
             "code": "fdmnes",
             "code_version": None,
             "larixite_version": larixite_version,
@@ -679,6 +772,11 @@ class FdmnesXasInput:
     @classmethod
     def from_yaml(cls, yamlpath: str | Path) -> "FdmnesXasInput":
         """Restore a FdmnesXasInput object from a YAML parameters file
+
+        The structure is restored from the pymatgen JSON written next to the YAML
+        file (`structure` key, see `dump_params()`), with its absorber site and
+        modifications; the source file (`structpath`) is not read. Files written by
+        older versions (no `structure` key) fall back to reading `structpath`.
 
         Parameters
         ----------
@@ -696,13 +794,38 @@ class FdmnesXasInput:
         with open(yamlpath) as fp:
             params_dict = yaml.safe_load(fp)
 
+        structpath = params_dict.pop("structpath")
+        record = params_dict.pop("structure", None)
         #: "!" placeholders (files written before they were mapped to None)
-        kwargs = {
-            k: (None if v == "!" else v)
-            for k, v in params_dict.items()
-            if k != "structpath"
+        kwargs: dict[str, Any] = {
+            k: (None if v == "!" else v) for k, v in params_dict.items()
         }
-        return cls(params_dict["structpath"], **kwargs)
+        if record is None:
+            logger.warning(
+                f"{yamlpath.name}: no `structure` record (older larixite) -> structure read from {structpath}"
+            )
+            return cls(structpath, **kwargs)
+        jsonpath = yamlpath.parent / record["json"]
+        pmgcls = Structure if record["class"] == "cif" else Molecule
+        obj = pmgcls.from_str(jsonpath.read_text(), fmt="json")
+        xs = get_structure_from_pmg(
+            obj,
+            kwargs["absorber"],
+            label=record["label"],
+            source=structpath,
+            name=record["name"],
+            frame=record.get("frame", 0),
+        )
+        xs.absorber_idx = record["absorber_idx"]
+        xs.modifications = list(record.get("modifications", []))
+        inp = cls(xs, **kwargs)
+        #: consistency check with the input file of the job
+        inpfile = yamlpath.parent / f"{inp.fileout_prefix}.inp"
+        if inpfile.is_file() and inp.get_structure() not in inpfile.read_text():
+            logger.warning(
+                f"{yamlpath.name}: the restored structure does not match the one in {inpfile.name}"
+            )
+        return inp
 
 
 def struct2fdmnes(

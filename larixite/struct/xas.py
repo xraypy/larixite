@@ -7,11 +7,14 @@ Atomic structure with an absorber element
 """
 
 import numpy as np
+from copy import deepcopy
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from collections.abc import Callable
 from typing import Union, List, Literal
 from random import Random
 from pymatgen.core import Molecule, Structure, Element, Site
+from pymatgen.transformations.transformation_abc import AbstractTransformation
 from larixite.utils import fcompact, get_logger, pprint
 
 TOIMPLEMENT = "To implement as subclass, depending on the input structure file format"
@@ -49,6 +52,44 @@ def site_label(site: Site) -> str:
     return f"{site.species_string}[{coords}]"
 
 
+def structs_equal(
+    struct1: Structure | Molecule,
+    struct2: Structure | Molecule,
+    atol: float = 1e-6,
+) -> bool:
+    """True if two pymatgen structures (or molecules) are the same
+
+    Same type, same sites in the same order with the same species and
+    occupancies, and coordinates within `atol` (for a Structure: lattice
+    matrix in Angstrom and fractional coordinates; for a Molecule: cartesian
+    coordinates in Angstrom). Site labels and properties are not compared.
+    """
+    if type(struct1) is not type(struct2) or len(struct1) != len(struct2):
+        return False
+    for site1, site2 in zip(struct1.sites, struct2.sites):
+        if dict(site1.species.items()) != dict(site2.species.items()):
+            return False
+    if isinstance(struct1, Structure) and isinstance(struct2, Structure):
+        return bool(
+            np.allclose(struct1.lattice.matrix, struct2.lattice.matrix, rtol=0, atol=atol)
+            and np.allclose(struct1.frac_coords, struct2.frac_coords, rtol=0, atol=atol)
+        )
+    return bool(np.allclose(struct1.cart_coords, struct2.cart_coords, rtol=0, atol=atol))
+
+
+def transformation_note(trans: AbstractTransformation) -> str:
+    """Note describing a pymatgen Transformation: class name and parameters
+
+    e.g. "RadialSiteDistortionTransformation(site_index=0, displacement=0.05, nn_only=True)"
+    """
+    try:
+        params = {k: v for k, v in trans.as_dict().items() if not k.startswith("@")}
+    except (AttributeError, TypeError, NotImplementedError):
+        return type(trans).__name__
+    args = ", ".join(f"{k}={v!r}" for k, v in params.items())
+    return f"{type(trans).__name__}({args})"
+
+
 @dataclass
 class XasStructure:
     """Data model for an atomic structure with an absorber element
@@ -71,6 +112,8 @@ class XasStructure:
     radius: float = 7  #: radius of the absorption sphere from the absorbing atom
     radius_ext: float = 2.5  #: radius extension of the absorption sphere => cluster_size = radius + radius_ext
     struct_type: str = Literal["crystal", "molecule"]  #: type of the structure
+    frame: int = 0  #: index of the frame in the source file (multi-frame files)
+    modifications: list[str] = field(default_factory=list)  #: notes on the changes applied to the source structure (see `modify()`)
 
     def __post_init__(self):
         self._absorber_idx = self.get_absorber_indexes()[0]
@@ -165,6 +208,98 @@ class XasStructure:
     @property
     def equivalent_sites(self):
         raise NotImplementedError(TOIMPLEMENT)
+
+    def _set_struct(self, obj: Structure | Molecule) -> None:
+        """Replace `self.struct` with `obj`, keeping `structure`/`molecule` in sync"""
+        raise NotImplementedError(TOIMPLEMENT)
+
+    def is_modified(self, atol: float = 1e-6) -> bool:
+        """True if the structure differs from the one in the source file (`filepath`)
+
+        The source file is read again (same absorber and frame) and compared with
+        `structs_equal()`. Without a readable source file of the same kind (e.g. a
+        cluster cut from a CIF file), the structure is considered modified.
+        """
+        from larixite.struct import get_structure  #: avoid circular import
+
+        if self.filepath is None or not Path(self.filepath).is_file():
+            return True
+        try:
+            ref = get_structure(self.filepath, self.absorber.symbol, frame=self.frame)
+        except (OSError, ValueError, AttributeError, IndexError) as exc:
+            logger.warning(f"[{self.label}] cannot read source {self.filepath}: {exc}")
+            return True
+        return not structs_equal(self.struct, ref.struct, atol=atol)
+
+    def modify(
+        self,
+        note: str | None,
+        func: Callable | AbstractTransformation,
+        inplace: bool = False,
+        label_suffix: str | None = None,
+    ) -> "XasStructure":
+        """Modify the structure and record a note about the change
+
+        Parameters
+        ----------
+        note : str or None
+            description of the change, appended to `modifications`
+            (None only with a pymatgen Transformation -> `transformation_note(func)`)
+        func : callable or pymatgen Transformation
+            callable: receives `self.struct` (Structure or Molecule), modifies it in
+            place and returns None, or returns a new Structure/Molecule
+            Transformation: applied with `func.apply_transformation(self.struct)`
+        inplace : bool
+            if False (default), modify a deep copy and leave `self` unchanged
+        label_suffix : str or None
+            if given, appended to `label` and `name` (e.g. "exp2pc")
+
+        Returns
+        -------
+        XasStructure
+            the modified structure (`self` if `inplace`)
+
+        Examples
+        --------
+        sg_exp = sg.modify("isotropic lattice expansion +2%", lambda s: s.apply_strain(0.02))
+        """
+        if isinstance(func, AbstractTransformation):
+            if note is None:
+                note = transformation_note(func)
+        elif not callable(func):
+            raise TypeError("`func` must be a callable or a pymatgen Transformation")
+        if not note:
+            raise ValueError("a `note` describing the modification is required")
+        xs = self if inplace else deepcopy(self)
+        obj = xs.struct
+        if isinstance(func, AbstractTransformation):
+            newobj = func.apply_transformation(obj)
+        else:
+            newobj = func(obj)
+        if newobj is None:
+            newobj = obj
+        if not isinstance(newobj, (Structure, Molecule)):
+            raise TypeError(f"`func` returned {type(newobj)}, not a Structure/Molecule")
+        xs._set_struct(newobj)
+        #: keep the absorber site if still valid, otherwise first absorber
+        idx = xs._absorber_idx
+        if idx is None or idx >= len(xs.struct) or not site_has_element(
+            xs.struct[idx], xs.absorber.symbol
+        ):
+            xs._absorber_idx = xs.get_absorber_indexes()[0]
+            logger.warning(
+                f"[{xs.label}] absorber site {idx} not valid after modification -> reset to {xs._absorber_idx}"
+            )
+        xs.build_sites()
+        xs.modifications.append(note)
+        if label_suffix:
+            #: keep only a structure file extension (a label may contain dots, e.g. "Fe2.646Ti.354O4")
+            suffix = Path(xs.name).suffix
+            if suffix.lower() not in (".cif", ".xyz"):
+                suffix = ""
+            xs.label = f"{xs.label}_{label_suffix}"
+            xs.name = f"{xs.label}{suffix}"
+        return xs
 
     def get_site(self, site_index: int):
         return self.struct[site_index]

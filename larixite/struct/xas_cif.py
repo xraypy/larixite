@@ -7,6 +7,7 @@ Specialize XasStructure to handle structures from CIF files
 """
 
 from dataclasses import dataclass
+from pymatgen.core import Molecule, Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from larixite.struct.xas import XasStructure
 from larixite.utils import get_logger
@@ -19,6 +20,12 @@ class XasStructureCif(XasStructure):
     @property
     def struct(self):
         return self.structure
+
+    def _set_struct(self, obj: Structure) -> None:
+        if not isinstance(obj, Structure):
+            raise TypeError(f"[{self.label}] expected a Structure, got {type(obj)}")
+        self.structure = obj
+        self.molecule = Molecule.from_dict(obj.as_dict())
 
     @property
     def sga(self):

@@ -102,6 +102,7 @@ def get_structure(
             molecule=molecule,
             struct_type="crystal",
             absorber=Element(absorber),
+            frame=frame,
         )
     #: XYZ
     elif filepath.suffix == ".xyz":
@@ -118,6 +119,7 @@ def get_structure(
             molecule=molecule,
             struct_type="molecule",
             absorber=Element(absorber),
+            frame=frame,
         )
     else:
         raise ValueError(f"unknown structure format '{format}'")
@@ -210,6 +212,81 @@ def get_structure_from_text(
     else:
         raise ValueError(f"unknown structure format '{format}'")
 
+    if not structout.struct.is_ordered:
+        logger.warning(
+            f"[{structout.name}] contains partially occupied sites that are not fully supported yet"
+        )
+    return structout
+
+
+def get_structure_from_pmg(
+    obj: Structure | Molecule,
+    absorber: str | int | Element,
+    label: str,
+    source: str | Path | None = None,
+    name: str | None = None,
+    frame: int = 0,
+) -> XasStructure:
+    """Get an XasStructure from an in-memory pymatgen Structure or Molecule (no file)
+
+    Parameters
+    ----------
+    obj : pymatgen Structure or Molecule
+        the atomic structure (copied): a Structure gives a `XasStructureCif`
+        (struct_type "crystal"), a Molecule a `XasStructureXyz` (struct_type "molecule")
+    absorber : str, int, or Element
+        atomic symbol or number of the absorbing element
+    label : str
+        short label of the structure
+    source : str, Path or None
+        file the structure derives from (e.g. the CIF a cluster was cut from), stored
+        as `filepath` for the provenance; None if it does not come from a file
+    name : str or None
+        unique name of the structure [None -> `label`]
+    frame : int, optional
+        frame of `source` the structure derives from [0]
+
+    Returns
+    -------
+    XasStructure
+
+    Examples
+    --------
+    sg_cl = get_structure_from_pmg(sg.cluster, "Zn", "ZnO4_cluster", source=sg.filepath)
+    """
+    if isinstance(absorber, str):
+        absorber = Element(absorber)
+    elif isinstance(absorber, int):
+        absorber = Element.from_Z(absorber)
+    filepath = Path(source) if source is not None else None
+    if name is None:
+        name = label
+    if isinstance(obj, Structure):
+        structure = obj.copy()
+        structout = XasStructureCif(
+            name=name,
+            label=label,
+            filepath=filepath,
+            structure=structure,
+            molecule=Molecule.from_dict(structure.as_dict()),
+            struct_type="crystal",
+            absorber=absorber,
+            frame=frame,
+        )
+    elif isinstance(obj, Molecule):
+        molecule = obj.copy()
+        structout = XasStructureXyz(
+            name=name,
+            label=label,
+            filepath=filepath,
+            structure=mol2struct(molecule),
+            molecule=molecule,
+            struct_type="molecule",
+            absorber=absorber,
+            frame=frame,
+        )
+    else:
+        raise TypeError(f"expected a pymatgen Structure or Molecule, got {type(obj)}")
     if not structout.struct.is_ordered:
         logger.warning(
             f"[{structout.name}] contains partially occupied sites that are not fully supported yet"
