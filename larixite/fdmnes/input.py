@@ -22,7 +22,7 @@ import subprocess
 from pymatgen.core import __version__ as pymatgen_version, Element, Molecule, Structure
 from pymatgen.io.cif import CifWriter
 from larixite.struct import get_structure, get_structure_from_text, get_structure_from_pmg
-from larixite.struct.xas import XasStructure
+from larixite.struct.xas import ABSORBER_TAG, XasStructure
 from larixite.struct.xas_cif import XasStructureCif
 from larixite.utils import get_logger, strict_ascii, isotime, read_textfile
 from larixite.version import __version__ as larixite_version
@@ -64,6 +64,36 @@ FDMNES_DEFAULT_PARAMS = {  #: "FDMNES key name": True/False
     "Gamma_max": True,
     "Gaussian": False,
 }
+
+
+#: tolerance used by FDMNES to bring fractional coordinates into [0, 1)
+FDMNES_FRAC_EPS = 1e-7
+
+
+def wrap_frac_coord(x: float, eps: float = FDMNES_FRAC_EPS) -> float:
+    """Bring a fractional coordinate into [0, 1) as FDMNES does
+
+    FDMNES (`spgroup.f90`, subroutine `spgroup`, version 2025_07_15) reduces the
+    fractional coordinates of the `Crystal` atoms before applying the space-group
+    operations, with `eps = 1e-7`, repeated twice::
+
+        where( posn > 1._db - eps ) posn = posn - 1
+        where( posn < - eps ) posn = posn + 1
+
+    so a value within `eps` of 1 (e.g. 1.0, as pymatgen may give after `x % 1` of a
+    tiny negative number, e.g. in a supercell) is read as ~0, and a value just below
+    0 as ~1. The generated positions are reduced in the same way, and duplicates
+    (same atom type, positions within 1e-6) are removed: a coordinate written as 1.0
+    or 0.0 gives the same atom list. Larixite applies the same reduction when writing
+    the input, only to get readable coordinates (0.0 instead of 1.0); the physics is
+    unchanged. A result of -0.0 is written as 0.0.
+    """
+    for _ in range(2):
+        if x > 1.0 - eps:
+            x -= 1.0
+        if x < -eps:
+            x += 1.0
+    return 0.0 if abs(x) < eps else x
 
 
 def _clean_env():
@@ -109,6 +139,7 @@ class FdmnesXasInput:
     gamma_max: float = 8  #: maximum energy for the convolution
     gaussian: float | str | None = None  #: gaussian broadening (= experimental braodening)
     estart: float | str | None = None  #: starting energy for the output spectrum
+    absorber_site_only: bool = False  #: crystal: calculate only the inequivalent site of the absorber atom (`Absorber`), not all sites of the absorbing element (`Z_absorber`)
 
     def __post_init__(self):
         """Validate and optimize attributes"""
@@ -122,6 +153,13 @@ class FdmnesXasInput:
             self.structpath = Path(self.structpath)
         if isinstance(self.structpath, XasStructure):
             self._xs = self.structpath
+            if self._xs.absorber != self.absorber:
+                errmsg = (
+                    f"absorber {self.absorber} differs from the absorber {self._xs.absorber} of the structure "
+                    f"-> change it with `XasStructure.modify(..., absorber=\"{self.absorber}\")`"
+                )
+                logger.error(errmsg)
+                raise ValueError(errmsg)
             self.structpath = self._xs.filepath
         else:
             self._xs = get_structure(self.structpath, absorber=self.absorber)
@@ -353,9 +391,12 @@ class FdmnesXasInput:
         logger.debug(f"Generating structure section for {struct_type}")
         structout = []
         if "crys" in struct_type.lower():
-            #: absorber
+            #: absorber: all sites of the absorbing element, or only the site of the absorber atom
             structout.append("Z_absorber")
             structout.append(f"{self.spacer}{self.absorber.Z}")
+            iabs_line = len(structout) - 2
+            abs_unique = self._xs.absorber_unique_idx if self.absorber_site_only else None
+            iatom = 0  #: atom number in the FDMNES `Crystal` list
             #: space group
             spgrp = self._xs.space_group
             if spgrp == 1:  #: FDMNES doesn't recognize 1 as a space group -> `P1`
@@ -388,9 +429,23 @@ class FdmnesXasInput:
                 for elem, elstr in zip(
                     site.species.elements, site.species_string.split(", ")
                 ):
-                    sitestr = f"{elem.Z:>3d} {site.a:15.10f} {site.b:15.10f} {site.c:15.10f} {occupancy:>5.3f} !{site.label:>4s} {wyckoff:>4s} {elstr:>4s}"
+                    #: fractional coordinates reduced to [0, 1) as FDMNES does (see `wrap_frac_coord`)
+                    fa, fb, fc = (wrap_frac_coord(float(x)) for x in (site.a, site.b, site.c))
+                    sitestr = f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {occupancy:>5.3f} !{site.label:>4s} {wyckoff:>4s} {elstr:>4s}"
                     structout.append(sitestr)
+                    iatom += 1
+                    if idx == abs_unique and elem.Z == self._xs.absorber.Z:
+                        structout[iabs_line] = "Absorber"
+                        structout[iabs_line + 1] = f"{self.spacer}{iatom}"
+            if abs_unique is not None and structout[iabs_line] != "Absorber":
+                errmsg = f"[{self._xs.label}] absorber site not found in the crystal atom list"
+                logger.error(errmsg)
+                raise ValueError(errmsg)
         elif "cif" in struct_type.lower():
+            if self.absorber_site_only:
+                errmsg = "`absorber_site_only` is implemented for struct_type 'crystal' only"
+                logger.error(errmsg)
+                raise NotImplementedError(errmsg)
             structout.append("Z_absorber")
             structout.append(f"{self.spacer}{self.absorber.Z}")
             structout.append("Cif_file")
@@ -687,6 +742,7 @@ class FdmnesXasInput:
             "gamma_max": self.gamma_max,
             "gaussian": _unset(self.gaussian),
             "estart": _unset(self.estart),
+            "absorber_site_only": self.absorber_site_only,
         }
 
         if yamlpath is None:
@@ -816,7 +872,15 @@ class FdmnesXasInput:
             name=record["name"],
             frame=record.get("frame", 0),
         )
-        xs.absorber_idx = record["absorber_idx"]
+        #: the absorber atom is tagged in the JSON; the recorded index is a check
+        #: (or the fallback for JSON written without the tag)
+        if not any(site.properties.get(ABSORBER_TAG) for site in obj):
+            xs._set_absorber_tag(record["absorber_idx"])
+            xs.build_sites()
+        elif xs.absorber_idx != record["absorber_idx"]:
+            logger.warning(
+                f"{yamlpath.name}: absorber site {xs.absorber_idx} (tag) differs from the recorded {record['absorber_idx']}"
+            )
         xs.modifications = list(record.get("modifications", []))
         inp = cls(xs, **kwargs)
         #: consistency check with the input file of the job

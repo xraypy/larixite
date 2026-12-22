@@ -54,6 +54,38 @@ def mol2struct(molecule: Molecule) -> Structure:
     return struct
 
 
+def read_pmg_structure(filepath: str | Path, frame: int = 0) -> Structure | Molecule:
+    """Read a structural file into a pymatgen object, independently of any absorber
+
+    Parameters
+    ----------
+    filepath : str or Path
+        CIF file (-> Structure) or XYZ file (-> Molecule)
+    frame : int, optional
+        index of the structure in multi-frame files [0]
+    """
+    filepath = Path(filepath)
+    if not filepath.exists():
+        errmsg = f"{filepath} not found"
+        logger.error(errmsg)
+        raise FileNotFoundError(errmsg)
+    if filepath.suffix == ".cif":
+        #: any pymatgen parsing error -> ValueError
+        try:
+            structs = CifParser(filepath, **PMG_CIF_OPTS)  # type: ignore[arg-type]
+        except Exception as exc:
+            raise ValueError(f"could not parse text of CIF from {filepath}") from exc
+        try:
+            return structs.parse_structures(primitive=False)[frame]
+        except Exception as exc:
+            raise ValueError(
+                f"could not get structure {frame} from text of CIF {filepath}"
+            ) from exc
+    if filepath.suffix == ".xyz":
+        return XYZ.from_file(filepath).all_molecules[frame]
+    raise ValueError(f"unknown structure format '{filepath.suffix}'")
+
+
 def get_structure(
     filepath: Union[str, Path], absorber: str, frame: int = 0
 ) -> XasStructure:
@@ -75,23 +107,11 @@ def get_structure(
     """
     if isinstance(filepath, str):
         filepath = Path(filepath)
-    if not filepath.exists():
-        errmsg = f"{filepath} not found"
-        logger.error(errmsg)
-        raise FileNotFoundError(errmsg)
     structout = None
+    obj = read_pmg_structure(filepath, frame=frame)
     #: CIF
-    if filepath.suffix == ".cif":
-        try:
-            structs = CifParser(filepath, **PMG_CIF_OPTS)
-        except Exception:
-            raise ValueError(f"could not parse text of CIF from {filepath}")
-        try:
-            struct = structs.parse_structures(primitive=False)[frame]
-        except Exception:
-            raise ValueError(
-                f"could not get structure {frame} from text of CIF {filepath}"
-            )
+    if isinstance(obj, Structure):
+        struct = obj
         molecule = Molecule.from_dict(struct.as_dict())
         logger.debug("structure created from a CIF file")
         structout = XasStructureCif(
@@ -105,10 +125,8 @@ def get_structure(
             frame=frame,
         )
     #: XYZ
-    elif filepath.suffix == ".xyz":
-        xyz = XYZ.from_file(filepath)
-        molecules = xyz.all_molecules
-        molecule = molecules[frame]
+    else:
+        molecule = obj
         structure = mol2struct(molecule)
         logger.debug("structure created from a XYZ file")
         structout = XasStructureXyz(
@@ -121,8 +139,6 @@ def get_structure(
             absorber=Element(absorber),
             frame=frame,
         )
-    else:
-        raise ValueError(f"unknown structure format '{format}'")
 
     if not structout.struct.is_ordered:
         logger.warning(

@@ -356,6 +356,167 @@ def test_from_yaml_legacy_no_structure_record(tmp_path):
     assert g.xs.struct == f.xs.struct
 
 
+
+# --- absorber atom identified by a site tag ---
+
+CIF_FE3O4 = Path(__file__).parent / "structs" / "Fe3O4_cub_fracOcc_Levy2012_ICSD-183969.cif"
+
+
+def _supercell_zn(nx=3, ny=3, nz=2):
+    from pymatgen.transformations.standard_transformations import (
+        SupercellTransformation,
+    )
+
+    xs = get_structure(CIF_ZNO, "Zn")
+    return xs.modify(None, SupercellTransformation.from_scaling_factors(nx, ny, nz))
+
+
+def test_absorber_tag_follows_sorting():
+    xs = get_structure(CIF_FE3O4, "Fe")
+    xs.absorber_idx = 1  #: second inequivalent Fe site (8a, tetrahedral, site 16)
+    site = xs.absorber_site
+    xs2 = xs.modify("sort", lambda s: s.get_sorted_structure(key=lambda x: -x.species.average_electroneg))
+    assert xs2.absorber_idx != xs.absorber_idx  #: the index changed...
+    assert xs2.absorber_site.frac_coords == pytest.approx(site.frac_coords)  #: ...the atom did not
+    group = xs.unique_sites[xs.absorber_unique_idx]
+    group2 = xs2.unique_sites[xs2.absorber_unique_idx]
+    assert (group2[1].species_string, group2[4]) == (group[1].species_string, group[4])
+
+
+def test_absorber_supercell_lowest_index():
+    xs = _supercell_zn()
+    assert len(xs.struct) == 72
+    zn = [i for i, s in enumerate(xs.struct) if s.specie.symbol == "Zn"]
+    assert xs.absorber_idx == zn[0]
+    assert len(xs._tagged_indexes()) == 1
+
+
+def test_doped_supercell_mn_absorber(tmp_path):
+    """ZnO 3x3x2 supercell, one Zn -> Mn, Mn absorber"""
+    sc = _supercell_zn()
+    izn = [i for i, s in enumerate(sc.struct) if s.specie.symbol == "Zn"][5]  #: not the absorber
+    assert izn != sc.absorber_idx
+    mn = sc.modify(f"Zn{izn} -> Mn", lambda s: s.replace(izn, "Mn"), absorber="Mn")
+    assert mn.absorber.symbol == "Mn"
+    assert mn.absorber_idx == izn
+    assert mn.cluster[0].specie.symbol == "Mn"
+    assert mn.is_modified()
+    #: replacing the absorber atom itself (the tag is dropped by `replace`)
+    i0 = sc.absorber_idx
+    mn0 = sc.modify("Zn -> Mn", lambda s: s.replace(i0, "Mn"), absorber="Mn")
+    assert mn0.absorber_idx == i0
+    #: the input refuses a structure with another absorber
+    with pytest.raises(ValueError, match="differs"):
+        FdmnesXasInput(mn, absorber="Zn", struct_type="crystal", outdir=tmp_path)
+    f = FdmnesXasInput(mn, absorber="Mn", struct_type="molecule", radius=4, outdir=tmp_path, fileout_prefix="mn")
+    jobdir = f.write_input()
+    g = FdmnesXasInput.from_yaml(jobdir / "mn_params.yaml")
+    assert g.xs.absorber.symbol == "Mn"
+    assert g.xs.absorber_idx == izn
+    assert g.get_structure() == f.get_structure()
+
+
+def test_absorber_removed_is_an_error():
+    sc = _supercell_zn()
+    i0 = sc.absorber_idx
+    with pytest.raises(ValueError, match="absorber_idx"):
+        sc.modify("remove the absorber", lambda s: s.remove_sites([i0]))
+    #: unless the new absorber is given
+    xs = sc.modify("remove the absorber", lambda s: s.remove_sites([i0]), absorber_idx=0)
+    assert xs.struct[xs.absorber_idx].specie.symbol == "Zn"
+
+
+def test_absorber_site_only_crystal():
+    lines = {}
+    for abs_idx in (0, 1):  #: Fe 16d (octahedral, mixed valence) and 8a (tetrahedral)
+        xs = get_structure(CIF_FE3O4, "Fe")
+        xs.absorber_idx = abs_idx
+        f = FdmnesXasInput(xs, absorber="Fe", struct_type="crystal", absorber_site_only=True)
+        text = f.get_structure().splitlines()
+        assert text[0] == "Absorber" and "Z_absorber" not in text
+        iatom = int(text[1])
+        atoms = text[text.index("Crystal") + 2 :]
+        assert atoms[iatom - 1].split()[0] == "26"  #: Fe
+        absite = xs.unique_sites[xs.absorber_unique_idx][1]
+        assert float(atoms[iatom - 1].split()[1]) == pytest.approx(absite.a, abs=1e-8)
+        lines[abs_idx] = iatom
+    assert lines[0] != lines[1]
+    f = FdmnesXasInput(CIF_FE3O4, absorber="Fe", struct_type="crystal")
+    assert f.get_structure().splitlines()[0] == "Z_absorber"
+    f = FdmnesXasInput(CIF_FE3O4, absorber="Fe", struct_type="cif", absorber_site_only=True)
+    with pytest.raises(NotImplementedError):
+        f.get_structure()
+
+
+def test_absorber_site_only_restored(tmp_path):
+    xs = get_structure(CIF_FE3O4, "Fe")
+    xs.absorber_idx = 1
+    f = FdmnesXasInput(xs, absorber="Fe", struct_type="crystal", absorber_site_only=True, outdir=tmp_path, fileout_prefix="oct")
+    jobdir = f.write_input()
+    g = FdmnesXasInput.from_yaml(jobdir / "oct_params.yaml")
+    assert g.absorber_site_only is True
+    assert g.xs.absorber_idx == xs.absorber_idx == 16
+    assert g.get_structure() == f.get_structure()
+
+
+def test_restore_json_without_tag(tmp_path):
+    """JSON written before the absorber tag: the recorded index is used"""
+    xs = get_structure(CIF_FE3O4, "Fe")
+    xs.absorber_idx = 1
+    f = FdmnesXasInput(xs, absorber="Fe", struct_type="crystal", outdir=tmp_path, fileout_prefix="old")
+    jobdir = f.write_input()
+    jsonpath = jobdir / "old_struct.json"
+    from pymatgen.core import Structure
+
+    s = Structure.from_str(jsonpath.read_text(), fmt="json")
+    s.remove_site_property("larixite_absorber")
+    jsonpath.write_text(s.to(fmt="json"))
+    g = FdmnesXasInput.from_yaml(jobdir / "old_params.yaml")
+    assert g.xs.absorber_idx == 16
+
+
+@pytest.mark.parametrize(
+    "x,expected",
+    [
+        (1.0, 0.0),
+        (1.0 - 5e-8, 0.0),  #: within eps of 1 -> ~0 (FDMNES: -5e-8, written as 0)
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (-1e-17, 0.0),
+        (-0.25, 0.75),
+        (0.5, 0.5),
+        (1.25, 0.25),
+        (0.9999998, 0.9999998),  #: farther than eps from 1: unchanged
+    ],
+)
+def test_wrap_frac_coord(x, expected):
+    from larixite.fdmnes.input import wrap_frac_coord
+
+    assert wrap_frac_coord(x) == pytest.approx(expected, abs=1e-12)
+    assert str(wrap_frac_coord(x)) != "-0.0"
+
+
+def test_crystal_coords_wrapped():
+    """Mn in a ZnO supercell: pymatgen gives c = 1.0 for the Mn site, written as 0.0"""
+    from pymatgen.transformations.standard_transformations import (
+        SupercellTransformation,
+    )
+
+    cif = Path(__file__).parent / "structs" / "ZnO_wurtzite_Weber1923_COD-1011259.cif"
+    xs = get_structure(cif, "Zn")
+    sc = xs.modify(None, SupercellTransformation.from_scaling_factors(3, 3, 2))
+    i0 = sc.absorber_idx
+    mn = sc.modify("Zn -> Mn", lambda s: s.replace(i0, "Mn"), absorber="Mn")
+    #: the case is really there: a raw coordinate equal to 1.0
+    assert max(x for _, s, *_ in mn.unique_sites for x in (s.a, s.b, s.c)) == 1.0
+    f = FdmnesXasInput(mn, absorber="Mn", struct_type="crystal")
+    lines = f.get_structure().splitlines()
+    atoms = lines[lines.index("Crystal") + 2 :]
+    for line in atoms:
+        for x in map(float, line.split()[1:4]):
+            assert 0.0 <= x < 1.0
+    assert "1.0000000000" not in f.get_structure()
+
 if __name__ == "__main__":
     test_fdmnes()
     test_green_scf_sync()

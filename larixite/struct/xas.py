@@ -18,6 +18,7 @@ from pymatgen.transformations.transformation_abc import AbstractTransformation
 from larixite.utils import fcompact, get_logger, pprint
 
 TOIMPLEMENT = "To implement as subclass, depending on the input structure file format"
+ABSORBER_TAG = "larixite_absorber"  #: site property (True on one site) identifying the absorber atom
 logger = get_logger("larixite.struct")
 rng = Random()
 
@@ -116,12 +117,59 @@ class XasStructure:
     modifications: list[str] = field(default_factory=list)  #: notes on the changes applied to the source structure (see `modify()`)
 
     def __post_init__(self):
-        self._absorber_idx = self.get_absorber_indexes()[0]
+        valid = self._tagged_absorbers()
+        if valid:
+            idx = valid[0]  #: tagged structure (e.g. restored from JSON): lowest index
+        else:
+            if self._tagged_indexes():
+                logger.warning(
+                    f"[{self.label}] tagged absorber site without {self.absorber.symbol} -> first absorber site used"
+                )
+            idx = self.get_absorber_indexes()[0]
+        self._set_absorber_tag(idx)
         self.build_sites()
 
+    def _tagged_indexes(self) -> list[int]:
+        """Indexes of the sites tagged as absorber (site property `ABSORBER_TAG`)"""
+        return [i for i, site in enumerate(self.struct) if site.properties.get(ABSORBER_TAG)]
+
+    def _tagged_absorbers(self) -> list[int]:
+        """Indexes of the tagged sites containing the absorber element"""
+        return [
+            i
+            for i in self._tagged_indexes()
+            if site_has_element(self.struct[i], self.absorber.symbol)
+        ]
+
+    def _set_absorber_tag(self, idx: int) -> None:
+        """Tag the site `idx` (index in `self.struct`) as the absorber, untag all others"""
+        self.struct.add_site_property(ABSORBER_TAG, [i == idx for i in range(len(self.struct))])
+        self._absorber_idx = idx
+
     @property
-    def absorber_idx(self):
-        assert self._absorber_idx is not None, "Absorber index not set!"
+    def absorber_idx(self) -> int:
+        """Index in `self.struct` of the absorber atom
+
+        The absorber atom is identified by a site property (`ABSORBER_TAG`) that
+        follows it when the sites are reordered, removed or copied (see `modify()`),
+        and is stored with the structure (pymatgen JSON).
+        """
+        valid = self._tagged_absorbers()
+        if len(valid) == 1:
+            self._absorber_idx = valid[0]
+        elif len(valid) > 1:
+            #: copies of the absorber (e.g. supercell made in place): lowest index
+            self._set_absorber_tag(valid[0])
+        else:
+            #: tag lost (e.g. structure replaced in place): last known index, if valid
+            idx = self._absorber_idx
+            if idx is None or idx >= len(self.struct) or not site_has_element(
+                self.struct[idx], self.absorber.symbol
+            ):
+                errmsg = f"[{self.label}] absorber site not found -> set `absorber_idx`"
+                logger.error(errmsg)
+                raise IndexError(errmsg)
+            self._set_absorber_tag(idx)
         return self._absorber_idx
 
     @absorber_idx.setter
@@ -139,13 +187,24 @@ class XasStructure:
             raise IndexError(errmsg)
         idx_in_struct = self.get_absorber_indexes()
         if value in idx_in_struct:
-            self._absorber_idx = value
+            self._set_absorber_tag(value)
         else:
+            #: index of the inequivalent absorber site (e.g. 1 -> second site)
             try:
-                self._absorber_idx = self.get_absorber_indexes()[value]
+                self._set_absorber_tag(idx_in_struct[value])
             except IndexError:
                 logger.error(idxerr)
                 raise IndexError(idxerr)
+
+    @property
+    def absorber_unique_idx(self) -> int:
+        """Index in `unique_sites` of the inequivalent site containing the absorber atom"""
+        group = self.unique_map.get(site_label(self.struct[self.absorber_idx]))
+        if group is None:
+            errmsg = f"[{self.label}] absorber site not found in the unique sites"
+            logger.error(errmsg)
+            raise IndexError(errmsg)
+        return group - 1
 
     @property
     def cluster_size(self):
@@ -216,20 +275,21 @@ class XasStructure:
     def is_modified(self, atol: float = 1e-6) -> bool:
         """True if the structure differs from the one in the source file (`filepath`)
 
-        The source file is read again (same absorber and frame) and compared with
-        `structs_equal()`. Without a readable source file of the same kind (e.g. a
-        cluster cut from a CIF file), the structure is considered modified.
+        The source file is read again (same frame, independently of the absorber)
+        and compared with `structs_equal()`. Without a readable source file of the
+        same kind (e.g. a cluster cut from a CIF file), the structure is considered
+        modified.
         """
-        from larixite.struct import get_structure  #: avoid circular import
+        from larixite.struct import read_pmg_structure  #: avoid circular import
 
         if self.filepath is None or not Path(self.filepath).is_file():
             return True
         try:
-            ref = get_structure(self.filepath, self.absorber.symbol, frame=self.frame)
-        except (OSError, ValueError, AttributeError, IndexError) as exc:
+            ref = read_pmg_structure(self.filepath, frame=self.frame)
+        except (OSError, ValueError, IndexError) as exc:
             logger.warning(f"[{self.label}] cannot read source {self.filepath}: {exc}")
             return True
-        return not structs_equal(self.struct, ref.struct, atol=atol)
+        return not structs_equal(self.struct, ref, atol=atol)
 
     def modify(
         self,
@@ -237,6 +297,8 @@ class XasStructure:
         func: Callable | AbstractTransformation,
         inplace: bool = False,
         label_suffix: str | None = None,
+        absorber: str | Element | None = None,
+        absorber_idx: int | None = None,
     ) -> "XasStructure":
         """Modify the structure and record a note about the change
 
@@ -253,6 +315,19 @@ class XasStructure:
             if False (default), modify a deep copy and leave `self` unchanged
         label_suffix : str or None
             if given, appended to `label` and `name` (e.g. "exp2pc")
+        absorber : str, Element or None
+            new absorbing element (e.g. "Mn" after substituting a Zn atom)
+        absorber_idx : int or None
+            absorber site after the modification, as for the `absorber_idx` setter;
+            if None, the absorber atom is located as follows:
+
+            1. the site(s) tagged as absorber containing the absorber element
+               (lowest index if several, e.g. copies in a supercell)
+            2. the site at the fractional (molecule: cartesian) coordinates of the
+               previous absorber, containing the absorber element (e.g. the
+               substituted site, the tag being dropped by `Structure.replace()`)
+            3. the only site containing the absorber element
+            4. otherwise: ValueError, `absorber_idx` must be given
 
         Returns
         -------
@@ -262,6 +337,7 @@ class XasStructure:
         Examples
         --------
         sg_exp = sg.modify("isotropic lattice expansion +2%", lambda s: s.apply_strain(0.02))
+        sg_mn = sg_sc.modify("Zn -> Mn", lambda s: s.replace(0, "Mn"), absorber="Mn")
         """
         if isinstance(func, AbstractTransformation):
             if note is None:
@@ -271,6 +347,9 @@ class XasStructure:
         if not note:
             raise ValueError("a `note` describing the modification is required")
         xs = self if inplace else deepcopy(self)
+        prev_idx = xs.absorber_idx  #: also (re)sets the tag on the absorber
+        prev_site = xs.struct[prev_idx]
+        prev_coords = prev_site.frac_coords if isinstance(xs.struct, Structure) else prev_site.coords
         obj = xs.struct
         if isinstance(func, AbstractTransformation):
             newobj = func.apply_transformation(obj)
@@ -281,15 +360,12 @@ class XasStructure:
         if not isinstance(newobj, (Structure, Molecule)):
             raise TypeError(f"`func` returned {type(newobj)}, not a Structure/Molecule")
         xs._set_struct(newobj)
-        #: keep the absorber site if still valid, otherwise first absorber
-        idx = xs._absorber_idx
-        if idx is None or idx >= len(xs.struct) or not site_has_element(
-            xs.struct[idx], xs.absorber.symbol
-        ):
-            xs._absorber_idx = xs.get_absorber_indexes()[0]
-            logger.warning(
-                f"[{xs.label}] absorber site {idx} not valid after modification -> reset to {xs._absorber_idx}"
-            )
+        if absorber is not None:
+            xs.absorber = Element(absorber) if isinstance(absorber, str) else absorber
+        if absorber_idx is not None:
+            xs.absorber_idx = absorber_idx
+        else:
+            xs._set_absorber_tag(xs._locate_absorber(prev_coords))
         xs.build_sites()
         xs.modifications.append(note)
         if label_suffix:
@@ -300,6 +376,37 @@ class XasStructure:
             xs.label = f"{xs.label}_{label_suffix}"
             xs.name = f"{xs.label}{suffix}"
         return xs
+
+    def _locate_absorber(self, prev_coords: np.ndarray) -> int:
+        """Locate the absorber atom after a modification (see `modify()`)"""
+        sym = self.absorber.symbol
+        valid = self._tagged_absorbers()
+        if valid:
+            if len(valid) > 1:
+                logger.info(
+                    f"[{self.label}] {len(valid)} copies of the absorber site (e.g. supercell) -> lowest index {valid[0]} (change it with `absorber_idx`)"
+                )
+            return valid[0]
+        is_struct = isinstance(self.struct, Structure)
+        for idx, site in enumerate(self.struct):
+            if not site_has_element(site, sym):
+                continue
+            if is_struct:
+                delta = site.frac_coords - prev_coords
+                delta -= np.round(delta)  #: periodic images
+            else:
+                delta = site.coords - prev_coords
+            if np.allclose(delta, 0, atol=1e-4):
+                return idx
+        candidates = [i for i, site in enumerate(self.struct) if site_has_element(site, sym)]
+        if len(candidates) == 1:
+            return candidates[0]
+        errmsg = (
+            f"[{self.label}] absorber {sym} not identified after the modification "
+            f"({len(candidates)} sites with {sym}) -> give `absorber_idx`"
+        )
+        logger.error(errmsg)
+        raise ValueError(errmsg)
 
     def get_site(self, site_index: int):
         return self.struct[site_index]
@@ -451,7 +558,13 @@ class XasStructure:
                 cluster["symbols"].append(site_symbol)
                 cluster["coords"].append(coords)
 
-        return Molecule(cluster["symbols"], cluster["coords"], labels=cluster["tags"])
+        ntags = len(cluster["symbols"])
+        return Molecule(
+            cluster["symbols"],
+            cluster["coords"],
+            labels=cluster["tags"],
+            site_properties={ABSORBER_TAG: [True] + [False] * (ntags - 1)},
+        )
 
     def show_unique_sites(self):
         """Show a tabular print for self.unique_sites"""
@@ -467,12 +580,14 @@ class XasStructure:
             "species_string",
         ]
         infos = []
+        #: inequivalent site containing the absorber atom (any of its equivalent atoms)
+        abs_unique = self.absorber_unique_idx
         for idx, site, istruct, occupancy, len_sites, wyckoff in self.unique_sites:
             try:
                 frac_coords = site.frac_coords
             except AttributeError:
                 frac_coords = [None, None, None]
-            if istruct == self.absorber_idx:
+            if idx == abs_unique:
                 idx = f"{idx} (abs)"
             infos.append(
                 [
