@@ -20,7 +20,7 @@ from fdmnes_reference import parse_cards
 logger = get_logger("larixite.test")
 
 
-def test_fdmnes():
+def test_fdmnes(tmp_path: Path):
     db = get_amcsd()
     cifids = {
         4438: ("S", "Fe"),
@@ -43,6 +43,7 @@ def test_fdmnes():
             assert len(cards["Crystal"]) > 2  #: lattice and atoms
             assert text.endswith("End\n")
             #: test the inputs writes correctly to disk into a temporary directory
+            f.outdir = tmp_path
             outdir = f.write_input()
             assert outdir.exists()
 
