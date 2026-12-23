@@ -15,6 +15,9 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from larixite.fdmnes import FdmnesXasInput
+from larixite.fdmnes.params import KEYWORDS
+
+ATTRIBUTES = {keyword: name for name, keyword in KEYWORDS.items()}
 
 STRUCTS = Path(__file__).parent / "structs"
 REFERENCE = Path(__file__).parent / "data" / "fdmnes_reference.json"
@@ -40,7 +43,7 @@ class Case(BaseModel):
     def get_input(self) -> str:
         f = FdmnesXasInput(STRUCTS / self.struct, absorber=self.absorber, **self.options)
         for key, val in self.flags.items():
-            f.params[key] = val
+            setattr(f, ATTRIBUTES[key], val)
         return f.get_input()
 
 

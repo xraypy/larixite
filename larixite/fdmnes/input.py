@@ -12,19 +12,32 @@ spectroscopy (XAS, XES, RIXS) from the atomic structures
 
 import hashlib
 import time
+from copy import deepcopy
 from typing import Any
 import yaml
-from dataclasses import dataclass
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from pathlib import Path
 import os
 import shutil
 import subprocess
 from pymatgen.core import __version__ as pymatgen_version, Element, Molecule, Structure
+from pymatgen.core.periodic_table import DummySpecies, Species
+from pymatgen.core.sites import Site
 from pymatgen.io.cif import CifWriter
 from larixite.struct import get_structure, get_structure_from_text, get_structure_from_pmg
 from larixite.struct.xas import ABSORBER_TAG, XasStructure, site_label
 from larixite.struct.xas_cif import XasStructureCif
-from larixite.fdmnes.cards import Card, DeprecationError, Section, render_input
+from larixite.fdmnes.cards import Card, DeprecationError, Section, read_cards, render_input
+from larixite.fdmnes.params import (
+    KEYWORDS,
+    REMOVED_PARAMS,
+    REMOVED_TEMPLATE,
+    FdmnesParams,
+    convert_old_params,
+    correct_edge,
+    default_edge,
+    first_error,
+)
 from larixite.utils import get_logger, isotime, read_textfile
 from larixite.version import __version__ as larixite_version
 
@@ -32,46 +45,6 @@ from larixite.version import __version__ as larixite_version
 logger = get_logger("larixite.fdmnes")
 
 TEMPLATE_FOLDER = Path(Path(__file__).parent.parent, "templates")
-
-REMOVED_TEMPLATE = (
-    "the FDMNES input template (`tmplpath`, `template`) was removed in larixite 2026.2.0: "
-    "larixite writes the input file from the parameters of `FdmnesXasInput`; "
-    "to write your own text use `write_input(inputtext=...)`"
-)
-
-FDMNES_DEFAULT_PARAMS = {  #: "FDMNES key name": True/False
-    "Energpho": False,
-    "Quadrupole": False,
-    "Polarize": False,  #: -> TODO: implement giving polarization vectors
-    "Density": False,
-    "Density_all": False,
-    "Green": True,
-    "Memory_save": True,
-    "Relativism": False,
-    "Spinorbit": False,
-    "SCF": False,
-    "SCF_exc": False,
-    "R_self": True,
-    "N_self": True,
-    "P_self": True,
-    "Vmax": False,
-    "Screening": False,  #: -> TODO
-    "Dilatorb": False,  #: -> TODO
-    "TDDFT": False,
-    "SpGr_atom": False,  #: `Full_atom` is by default since March 2026
-    "Hedin": False,  #: `PBE69` is by default since March 2026
-    "Atom_conf": False,  #: preferred over `Atom` (permits to keep atomic number in the list of atoms) -> TODO
-    "COOP": False,  #: -> TODO
-    "Convolution": True,
-    "E_cut": False,  #: taken from E_fermi
-    "Dec": False,  #: apply energy shift by E_cut
-    "Ecent": True,  #: arctan center
-    "Elarg": True,  #: arctan width
-    "Gamma_hole": False,  #: use core-hole broadening
-    "Gamma_max": True,
-    "Gaussian": False,
-}
-
 
 #: tolerance used by FDMNES to bring fractional coordinates into [0, 1)
 FDMNES_FRAC_EPS = 1e-7
@@ -120,134 +93,237 @@ def _clean_env():
     return env
 
 
-@dataclass
-class FdmnesXasInput:
-    """Input generator for a XAS calculation with FDMNES"""
+def _to_element(value: str | Element) -> Element:
+    """Element from its symbol"""
+    if isinstance(value, Element):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"absorber: needs an element, e.g. \"Fe\" (got {value!r})")
+    try:
+        return Element(value)
+    except ValueError:
+        raise ValueError(f"absorber: {value!r} is not an element") from None
 
-    structpath: (
-        str | Path | XasStructure
-    )  #: str or path to the structural file, or directly the XasStructure object
-    absorber: str | int | Element  #: atomic symbol or number of the absorbing element
-    edge: str | None = None  #: edge for calculation
-    struct_type: str | None = None  #: type of the structure
-    frame: int = (
-        0  #: index of the frame inside the structure (e.g. for multi-frame XYZ files)
+
+class CrystalAtom(BaseModel):
+    """A line of the `Crystal` list of atoms: one species on a site"""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    group: int  #: index of the site in the list of sites used
+    istruct: int  #: index of the site in `XasStructure.struct`
+    site: Site
+    species: Element | Species | DummySpecies
+    occupancy: float
+    wyckoff: str
+
+
+class FdmnesXasInput(FdmnesParams):
+    """Input generator for a XAS calculation with FDMNES
+
+    The parameters are attributes (see `show_params()`), given at the creation or
+    changed later: `None` = card not written (FDMNES decides), `False` = off,
+    `True` or a value = written.
+
+    Parameters
+    ----------
+    structpath : str, Path or XasStructure
+        path to the structural file, or directly the XasStructure object
+    absorber : str or Element
+        absorbing element (not its atomic number); to change it later, or to
+        calculate a single atom: `f.absorber = "O"` (element) or `f.absorber = 0` (index of
+        the atom in the list written in the input, from 0)
+    **params
+        all the other attributes
+    """
+
+    structpath: Path | None = Field(None, frozen=True, description="structural file")
+    absorber: Element = Field(description="absorbing element")
+    absorber_site_only: bool = Field(
+        False, description="crystal: only the site of the absorber atom, not all those of the element"
     )
-    radius: float = 7  #: radius of the calculation
-    green: bool = True  #: use muffin-tin approximation
-    scf: bool = False  #: enable SCF
-    erange: str = "-10.0 0.25 60.0 1.0 100.0"  #: energy range
-    rself: float | None = None  #: radius for the SCF calculation
-    nself: int = 100  #: number of maximum iterations for the SCF calculation
-    pself: float = 0.025  #: initial weight for the SCF calculation
-    vmax: float | str | None = None  #: maximum potential value for molecules
-    fileout_prefix: str | None = None  #: prefix for the FDMNES job (deafault: "job" / extension: .inp)
-    tmplpath: None = None  #: removed in 2026.2.0 (the input file is not based on a template anymore)
-    params: dict[str, bool] | None = None  #: enable/disable parameters for FDMNES
-    optimize: bool = False  #: optimize the input parameters
-    spacer: str = "   "  #: spacer string for the FDMNES input text
-    outdir: str | Path | None = None  #: path to the output directory of the FDMNES jobs
-    ecut: float | str | None = None  #: energy cutoff for the convolution
-    ecent: float = 30.  #: energy center for the convolution
-    elarg: float = 30.  #: energy width for the convolution
-    gamma_hole: float | str | None = None  #: start width of the energy convolution (None -> core-hole broadening)
-    gamma_max: float = 8  #: maximum energy for the convolution
-    gaussian: float | str | None = None  #: gaussian broadening (= experimental braodening)
-    estart: float | str | None = None  #: starting energy for the output spectrum
-    absorber_site_only: bool = False  #: crystal: calculate only the inequivalent site of the absorber atom (`Absorber`), not all sites of the absorbing element (`Z_absorber`)
+    edge: str = Field("K", description="absorption edge")
+    struct_type: str = Field("crystal", description="crystal, cif or molecule")
+    frame: int = Field(0, frozen=True, description="index of the frame in the structural file")
+    optimize: bool = Field(False, description="choose the parameters left at None")
+    fileout_prefix: str = Field("job", description="name of the job")
+    outdir: Path = Field(
+        default_factory=lambda: Path.home() / ".larixite" / "fdmnes", description="directory of the jobs"
+    )
+    spacer: str = Field("   ", description="indentation of the values in the input")
 
-    def __post_init__(self):
-        """Validate and optimize attributes"""
-        #: absorber
-        if isinstance(self.absorber, str):
-            self.absorber = Element(self.absorber)
-        elif isinstance(self.absorber, int):
-            self.absorber = Element.from_Z(self.absorber)
-        #: init structure object and type
-        if isinstance(self.structpath, str):
-            self.structpath = Path(self.structpath)
-        if isinstance(self.structpath, XasStructure):
-            self._xs = self.structpath
-            if self._xs.absorber != self.absorber:
+    _xs: XasStructure = PrivateAttr()
+    _jobs: list[Path] = PrivateAttr(default_factory=list)
+    _modified_cache: bool | None = PrivateAttr(default=None)
+    _auto_edge: bool = PrivateAttr(default=True)  #: edge chosen from the absorber
+    _abs_species: str | None = PrivateAttr(default=None)  #: species of the absorber line, if chosen by index
+
+    def __init__(
+        self,
+        structpath: str | Path | XasStructure,
+        absorber: str | Element,
+        **params: Any,
+    ) -> None:
+        if params.pop("tmplpath", None) is not None:
+            raise DeprecationError(REMOVED_TEMPLATE)
+        if params.get("params", "") is None:
+            del params["params"]
+        self.check_names(list(params))
+        absorber = _to_element(absorber)
+        if isinstance(structpath, XasStructure):
+            xs = structpath
+            if xs.absorber != absorber:
                 errmsg = (
-                    f"absorber {self.absorber} differs from the absorber {self._xs.absorber} of the structure "
-                    f"-> change it with `XasStructure.modify(..., absorber=\"{self.absorber}\")`"
+                    f"absorber {absorber} differs from the absorber {xs.absorber} of the structure "
+                    f"-> change it with `XasStructure.modify(..., absorber=\"{absorber}\")`"
                 )
                 logger.error(errmsg)
                 raise ValueError(errmsg)
-            self.structpath = self._xs.filepath
         else:
-            self._xs = get_structure(self.structpath, absorber=self.absorber)
-        if self.fileout_prefix is None:
-            self.fileout_prefix = "job"
-        #: parameters
-        #: always a copy: neither the defaults nor the dict given by the user are modified
-        self.params = dict(
-            FDMNES_DEFAULT_PARAMS if self.params is None else self.params
-        )
-        self.params["Green"] = self.green
-        self.params["SCF"] = self.scf
-        #: radius
-        self.set_radius(self.radius)
-        #: R_self
-        if self.rself is None:
-            self.set_rself()
-        else:
-            self.params["R_self"] = True
-        #: atictivate Vmax if given by the user
-        if self.vmax is None:
-            self.params["Vmax"] = False
-            self.vmax = "!"
-        else:
-            self.params["Vmax"] = True
-        #: structure type
-        if self.struct_type is None:
-            self.struct_type = self._xs.struct_type
-        else:
-            self._xs.struct_type = self.struct_type
-        #: absorption edge
-        self.validate_edge()
-        #: optimize params
-        if self.optimize:
-            self.params = self.optimize_params()
-        #: set outdir to None before writing the input
-        if isinstance(self.outdir, str):
-            self.outdir = Path(self.outdir)
-        if self.outdir is None:
-            self.outdir = Path.home() / ".larixite" / "fdmnes"
-        #: CONVOLUTION
-        if self.ecut is None:
-            self.params["E_cut"] = False
-            self.ecut = "!"
-        else:
-            self.params["E_cut"] = True
-        if self.gamma_hole is None:
-            self.params["Gamma_hole"] = False
-            self.gamma_hole = "!"
-        else:
-            self.params["Gamma_hole"] = True
-        if self.gaussian is None:
-            self.params["Gaussian"] = False
-            self.gaussian = "!"
-        else:
-            self.params["Gaussian"] = True
-        if self.estart is None:
-            self.params["Estart"] = False
-            self.estart = "!"
-        else:
-            self.params["Estart"] = True
-        #: store a list of jobs
-        self._jobs = []
+            xs = get_structure(Path(structpath), absorber=absorber)
+        edge = params.pop("edge", None)
+        params["edge"] = default_edge(absorber.Z) if edge is None else correct_edge(edge)
+        if params.get("struct_type") is None:
+            params["struct_type"] = xs.struct_type
+        for name in ("fileout_prefix", "outdir"):
+            if params.get(name, "") is None:
+                del params[name]
+        try:
+            super().__init__(structpath=xs.filepath, absorber=absorber, **params)
+        except ValidationError as err:
+            raise ValueError(first_error(err)) from None
+        self._xs = xs
+        self._auto_edge = edge is None
+        xs.struct_type = self.struct_type
+        xs.radius = self.radius
 
-    def __setattr__(self, name: str, value):
-        """Sync green/scf with params dict on assignment"""
-        if name == "tmplpath" and value is not None:
-            raise DeprecationError(REMOVED_TEMPLATE)
-        super().__setattr__(name, value)
-        if name == "green" and hasattr(self, "params") and self.params is not None:
-            self.params["Green"] = value
-        elif name == "scf" and hasattr(self, "params") and self.params is not None:
-            self.params["SCF"] = value
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Check the value and keep the structure in sync"""
+        if name.startswith("_"):
+            super().__setattr__(name, value)
+            return
+        if name == "tmplpath":
+            if value is not None:
+                raise DeprecationError(REMOVED_TEMPLATE)
+            return
+        self.check_names([name])
+        if name == "absorber":
+            self._set_absorber(value)
+            return
+        if type(self).model_fields[name].frozen:
+            raise AttributeError(f"`{name}` cannot be changed, create a new input")
+        if name == "edge":
+            self._auto_edge = value is None
+            value = default_edge(self.absorber.Z) if value is None else correct_edge(value)
+        elif name in ("fileout_prefix", "outdir") and value is None:
+            value = type(self).model_fields[name].get_default(call_default_factory=True)
+        elif name == "struct_type" and value is None:
+            value = "crystal" if isinstance(self._xs, XasStructureCif) else "molecule"
+        try:
+            super().__setattr__(name, value)
+        except ValidationError as err:
+            raise ValueError(first_error(err)) from None
+        if name in ("radius", "struct_type"):
+            setattr(self._xs, name, getattr(self, name))
+
+    @property
+    def params(self) -> None:
+        """Removed in 2026.2.0"""
+        raise DeprecationError(REMOVED_PARAMS)
+
+    def _set_absorber(self, value: str | int | Element) -> None:
+        """Change the absorber: an element or a single atom
+
+        - `f.absorber = "Fe"`: all the atoms of the element (`Z_absorber`)
+        - `f.absorber = 0`: only the atom with this index, from 0, in the list of atoms
+          (`Absorber`); its element and position are printed. For a crystal it is the
+          list written in the input (`Crystal`), for a molecule the one of the structural file.
+
+        `f.absorber` always gives the element. A molecule is always calculated for a single
+        atom: with an element, the first one. The structure given at the creation is not changed.
+        """
+        if isinstance(value, bool) or not isinstance(value, (str, Element)) and not hasattr(value, "__index__"):
+            raise ValueError(f"absorber: needs an element or the index of an atom (got {value!r})")
+        idx: int | None = None
+        species: str | None = None
+        if isinstance(value, (str, Element)):
+            elem = _to_element(value)
+            if elem.symbol not in {el.symbol for el in self._xs.struct.composition.elements}:
+                raise ValueError(f"absorber: {elem.symbol} is not in the structure ({self._xs.formula})")
+        else:
+            atoms = self._list_atoms()
+            iatom = value.__index__()
+            if not 0 <= iatom < len(atoms):
+                listed = ", ".join(f"{i}: {sp.symbol}" for i, (_, sp) in enumerate(atoms[:20]))
+                more = ", ..." if len(atoms) > 20 else ""
+                raise ValueError(f"absorber: no atom {iatom}, the atoms are {listed}{more}")
+            idx, sp = atoms[iatom]
+            elem, species = Element(sp.symbol), str(sp)
+        if elem != self._xs.absorber or (idx is not None and idx != self._xs.absorber_idx):
+            #: the structure may be used by other inputs
+            xs = deepcopy(self._xs)
+            xs.absorber = elem
+            xs._set_absorber_tag(xs.get_absorber_indexes()[0] if idx is None else idx)
+            xs.build_sites()
+            self._xs = xs
+        super().__setattr__("absorber", elem)
+        super().__setattr__("absorber_site_only", idx is not None)
+        self._abs_species = species
+        if self._auto_edge:
+            super().__setattr__("edge", default_edge(elem.Z))
+        if idx is not None:
+            print(f"absorber: atom {iatom}, {self._describe_site(idx, species)}")
+
+    def _describe_site(self, idx: int, species: str | None) -> str:
+        """Element, label and position of a site of the structure"""
+        site = self._xs.struct[idx]
+        name = species or self.absorber.symbol
+        label = f" ({site.label})" if site.label not in (None, name) else ""
+        is_crystal = isinstance(self._xs, XasStructureCif)
+        coords = [wrap_frac_coord(float(x)) for x in site.frac_coords] if is_crystal else site.coords
+        unit = "fractional" if is_crystal else "A"
+        return f"{name}{label} at {' '.join(f'{x:.4f}' for x in coords)} ({unit})"
+
+    def _list_atoms(self) -> list[tuple[int, Any]]:
+        """Atoms that can be chosen with an index: (index in `xs.struct`, species)"""
+        if isinstance(self._xs, XasStructureCif):
+            return [(atom.istruct, atom.species) for atom in self._crystal_atoms()]
+        return [(i, site.species.elements[0]) for i, site in enumerate(self._xs.struct)]
+
+    def _absorber_line(self) -> int:
+        """Index of the absorber atom in the list of atoms (see `_set_absorber()`)"""
+        if not isinstance(self._xs, XasStructureCif):
+            return self._xs.absorber_idx
+        group = (
+            self._xs.absorber_idx
+            if self._xs.space_group_setting is None
+            else self._xs.absorber_unique_idx
+        )
+        lines = [
+            (i, str(atom.species))
+            for i, atom in enumerate(self._crystal_atoms())
+            if atom.group == group and atom.species.Z == self._xs.absorber.Z
+        ]
+        if not lines:
+            errmsg = f"[{self._xs.label}] absorber site not found in the crystal atom list"
+            logger.error(errmsg)
+            raise ValueError(errmsg)
+        #: several species of the element on the site, e.g. Fe2+ and Fe3+
+        return next((i for i, name in lines if name == self._abs_species), lines[-1][0])
+
+    def show_params(self) -> None:
+        """Print all the parameters: attribute, value and description"""
+        rows: list[tuple[str, str, str]] = []
+        for name, info in type(self).model_fields.items():
+            value = getattr(self, name)
+            text = value.symbol if isinstance(value, Element) else value
+            text = str(text) if isinstance(text, Path) else repr(text)
+            description = info.description or ""
+            if name == "absorber" and self.absorber_site_only:
+                description += f", only the atom {self._absorber_line()}"
+            rows.append((name, text, description))
+        for name, text, description in rows:
+            print(f"{name:18s} {text:32s} {description}")
 
     @property
     def xs(self):
@@ -255,9 +331,8 @@ class FdmnesXasInput:
 
     def _is_modified(self) -> bool:
         """`self.xs.is_modified()`, cached during `write_input()`"""
-        cached = getattr(self, "_modified_cache", None)
-        if cached is not None:
-            return cached
+        if self._modified_cache is not None:
+            return self._modified_cache
         return self._xs.is_modified()
 
     def _cif_filename(self) -> str:
@@ -283,91 +358,50 @@ class FdmnesXasInput:
             "label": self._xs.label,
             "frame": self._xs.frame,
             "absorber_idx": int(self._xs.absorber_idx),
+            "absorber_species": self._abs_species,
             "modified": modified,
             "modifications": modifications,
         }
 
-    def set_radius(self, value: float):
+    def set_radius(self, value: float) -> None:
+        """Same as `f.radius = value`"""
         self.radius = value
-        self._xs.radius = value
 
-    def set_rself(self):
-        if self.radius < 3.5:
-            self.rself = self.radius
-        else:
-            self.rself = 3.5
-        logger.debug(f"R_self set to {self.rself} for radius {self.radius}")
+    def optimize_params(self) -> dict[str, bool | float]:
+        """Values chosen by `optimize` for this structure and absorber
 
-    def validate_edge(self):
-        """Validates and adjusts the edge attribute"""
-
-        valid_edges = [
-            "K",
-            "L1",
-            "L2",
-            "L3",
-            "L23",
-            "M1",
-            "M2",
-            "M3",
-            "M23",
-            "M4",
-            "M5",
-            "M45",
-            "N1",
-            "N2",
-            "N3",
-            "N23",
-            "N4",
-            "N5",
-            "N45",
-        ]
-        if self.edge is None:
-            self.edge = "K" if self.absorber.Z < 58 else "L"
-        if self.edge == "L":
-            self.edge = "L23"
-            logger.warning("Edge 'L' changed to 'L23'")
-        if self.edge == "M":
-            self.edge = "M45"
-            logger.warning("Edge 'M' changed to 'M45'")
-        if self.edge not in valid_edges:
-            bad_edge = self.edge
-            self.edge = "K" if self.absorber.Z < 58 else "L"
-            logger.error(f"Edge {bad_edge} not valid -> changed to {self.edge}")
-
-    def optimize_params(self) -> dict:
-        """Optimize the given input parameters"""
-        params = self.params.copy()
+        They are used only for the parameters left at None, which are not modified.
+        """
+        params: dict[str, bool | float] = {}
         atoms_z = [species.Z for species in self._xs.struct.types_of_species]
         abs_z = self.absorber.Z
         transition_metals = [range(21, 31), range(39, 49), range(57, 81)]
-
         if any(abs_z in r for r in transition_metals):
-            params["Quadrupole"] = True
-
+            params["quadrupole"] = True
         if self.edge == "L23" and abs_z in range(21, 26):
-            params["TDDFT"] = True
-
+            params["tddft"] = True
         if any(z > 36 for z in atoms_z):
-            params["Relativism"] = True
-
+            params["relativism"] = True
         if any(z > 50 for z in atoms_z):
-            params["Spinorbit"] = True
+            params["spinorbit"] = True
+        if "mol" in self.struct_type.lower():
+            params["vmax"] = -6
+        params["scf"] = True
+        return params
+
+    def _get_values(self) -> dict[str, Any]:
+        """Values of the parameters written in the input: attributes, completed by `optimize`"""
+        values: dict[str, Any] = {name: getattr(self, name) for name in KEYWORDS}
+        if not self.optimize:
+            return values
+        added = {k: v for k, v in self.optimize_params().items() if values[k] is None}
+        if added:
+            logger.info(f"optimize: {', '.join(f'{k}={v}' for k, v in added.items())}")
+        if added.get("spinorbit"):
             logger.info(
                 "Spinorbit enabled. **NOTE**: the simulations are typically 4 to 8 times longer and need 2 times more memory space"
             )
-
-        if "mol" in self.struct_type.lower():
-            params["Vmax"] = True
-            self.vmax = -6
-            logger.info(f"Molecule: Vmax enablend and set to {self.vmax}")
-
-        #: enable SCF
-        self.scf = True
-        params["SCF"] = True
-        logger.info("SCF enabled")
-
-        return params
+        return values | added
 
     def get_structure(self, struct_type: str | None = None) -> str:
         """Get the text of the structure section of the input (see `get_structure_cards()`)"""
@@ -400,7 +434,6 @@ class FdmnesXasInput:
         """
         if struct_type is not None:
             self.struct_type = struct_type
-            self.optimize_params()
         else:
             struct_type = self.struct_type
         if "crys" in struct_type.lower() and isinstance(self._xs.struct, Molecule):
@@ -409,71 +442,42 @@ class FdmnesXasInput:
             raise AttributeError(errmsg)
         logger.debug(f"Generating structure section for {struct_type}")
         if "crys" in struct_type.lower():
-            #: space group and list of atoms (only the inequivalent ones, except for `P1`)
+            #: space group: `P1` with all the atoms, or the inequivalent atoms only
             if self._xs.space_group_setting is None:
                 logger.info(
                     f"[{self._xs.label}] the cell is not in a setting of space group {self._xs.space_group} (e.g. supercell) -> `P1` with all the atoms"
                 )
                 spgrp: int | str = "P1"
-                sites = self._all_sites()
             else:
                 spgrp = self._xs.space_group
                 #: FDMNES doesn't recognize 1 and 2 as space groups
                 spgrp = {1: "P1", 2: "P-1"}.get(spgrp, spgrp)
-                sites = self._xs.unique_sites
-            #: crystal
-            abs_idx: int | None = None  #: index of the absorber in `sites`
-            if self.absorber_site_only:
-                abs_idx = (
-                    self._xs.absorber_unique_idx
-                    if sites is self._xs.unique_sites
-                    else self._xs.absorber_idx
-                )
-            abs_atom: int | None = None  #: number of the absorber atom in the `Crystal` list
             lattice = self._xs.sym_struct.lattice
-            atoms: list[str] = [
+            lines: list[str] = [
                 f"{self.spacer}{lattice.a} {lattice.b} {lattice.c} {lattice.alpha} {lattice.beta} {lattice.gamma}"
             ]
-            for (
-                idx,
-                site,
-                site_index,
-                occupancy,
-                len_sites,
-                wyckoff,
-            ) in sites:
-                zelems = [elem.Z for elem in site.species.elements]
-                if not len(set(zelems)) == 1:
-                    logger.warning(
-                        f"[{self._xs.label}] site {idx} has species with different Z -> {site.species_string}"
-                    )
-                #: one line per species with its own occupancy (partial occupancy is treated by FDMNES)
-                for elem, occ in site.species.items():
-                    elstr = str(elem) if site.is_ordered else f"{elem}:{occ:.4}"
-                    #: fractional coordinates reduced to [0, 1) as FDMNES does (see `wrap_frac_coord`)
-                    fa, fb, fc = (wrap_frac_coord(float(x)) for x in (site.a, site.b, site.c))
-                    sitestr = f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {format_occupancy(occ)} !{site.label:>4s} {wyckoff:>4s} {elstr:>4s}"
-                    atoms.append(sitestr)
-                    if idx == abs_idx and elem.Z == self._xs.absorber.Z:
-                        abs_atom = len(atoms) - 1  #: the first line is the lattice
-            #: absorber: all sites of the absorbing element, or only the site of the absorber atom
-            if abs_idx is None:
-                absorber = self._card("Z_absorber", self.absorber.Z)
-            elif abs_atom is not None:
-                absorber = self._card("Absorber", abs_atom)
+            for atom in self._crystal_atoms():
+                site, elem = atom.site, atom.species
+                elstr = str(elem) if site.is_ordered else f"{elem}:{atom.occupancy:.4}"
+                #: fractional coordinates reduced to [0, 1) as FDMNES does (see `wrap_frac_coord`)
+                fa, fb, fc = (wrap_frac_coord(float(x)) for x in (site.a, site.b, site.c))
+                lines.append(
+                    f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {format_occupancy(atom.occupancy)} !{site.label:>4s} {atom.wyckoff:>4s} {elstr:>4s}"
+                )
+            #: absorber: all sites of the absorbing element, or only the absorber atom (numbered from 1)
+            if self.absorber_site_only:
+                absorber = self._card("Absorber", self._absorber_line() + 1)
             else:
-                errmsg = f"[{self._xs.label}] absorber site not found in the crystal atom list"
-                logger.error(errmsg)
-                raise ValueError(errmsg)
+                absorber = self._card("Z_absorber", self.absorber.Z)
             return [
                 absorber,
                 self._card("Spgroup", spgrp),
                 self._card("Occupancy"),
-                Card(keyword="Crystal", lines=atoms),
+                Card(keyword="Crystal", lines=lines),
             ]
         if "cif" in struct_type.lower():
             if self.absorber_site_only:
-                errmsg = "`absorber_site_only` is implemented for struct_type 'crystal' only"
+                errmsg = "a single absorber atom (`absorber` as index, `absorber_site_only`) is not possible with struct_type 'cif' -> use 'crystal'"
                 logger.error(errmsg)
                 raise NotImplementedError(errmsg)
             return [
@@ -482,6 +486,7 @@ class FdmnesXasInput:
             ]
         if "mol" in struct_type.lower():
             #: build the cluster and map by distance from absorber at (0,0,0)
+            self._xs.radius = self.radius  #: the structure may be shared with other inputs
             mol = self._xs.cluster
             map_mol_by_dist = [(0, 0)]
             for i, site in enumerate(mol[1:]):
@@ -502,76 +507,83 @@ class FdmnesXasInput:
         logger.error(errmsg)
         raise AttributeError(errmsg)
 
-    def _all_sites(self) -> list[tuple]:
-        """All the sites of the structure, in the same form as `XasStructure.unique_sites`"""
-        wyckoffs = {idx: wyckoff for idx, *_, wyckoff in self._xs.unique_sites}
-        sites: list[tuple] = []
-        for i, site in enumerate(self._xs.struct):
-            unique = self._xs.unique_map[site_label(site)] - 1
-            sites.append((i, site, i, self._xs.get_occupancy(site), 1, wyckoffs[unique]))
-        return sites
+    def _crystal_atoms(self) -> list[CrystalAtom]:
+        """Atoms of the `Crystal` list, one per species on a site with its own occupancy
+
+        The inequivalent sites, or all the sites if the cell is not in a setting of its
+        space group. Partial occupancy is treated by FDMNES.
+        """
+        if self._xs.space_group_setting is None:
+            wyckoffs = {idx: wyckoff for idx, *_, wyckoff in self._xs.unique_sites}
+            sites = [
+                (i, i, site, wyckoffs[self._xs.unique_map[site_label(site)] - 1])
+                for i, site in enumerate(self._xs.struct)
+            ]
+        else:
+            sites = [
+                (idx, istruct, site, wyckoff)
+                for idx, site, istruct, _, _, wyckoff in self._xs.unique_sites
+            ]
+        return [
+            CrystalAtom(
+                group=group, istruct=istruct, site=site, species=species, occupancy=occ, wyckoff=wyckoff
+            )
+            for group, istruct, site, wyckoff in sites
+            for species, occ in site.species.items()
+        ]
 
     def _card(self, keyword: str, *values: object) -> Card:
         """Card with its values, one per line, indented by `self.spacer`"""
         return Card.of(keyword, *values, spacer=self.spacer)
 
-    def _enabled(self, params: dict[str, bool], *names: str) -> list[Card]:
-        """Cards without values, those enabled in `params`"""
-        return [self._card(name) for name in names if params.get(name) is True]
-
-    def _valued(self, params: dict[str, bool], **values: object) -> list[Card]:
-        """Cards with a value, those enabled in `params`"""
+    def _cards(self, values: dict[str, Any], *names: str) -> list[Card]:
+        """Cards of the given parameters, without those at None or False"""
         cards: list[Card] = []
-        for name, value in values.items():
-            if params.get(name) is not True:
+        for name in names:
+            value = values[name]
+            if value is None or value is False:
                 continue
-            if value is None or value == "!":
-                logger.warning(f"{name} is enabled without a value -> not written")
-                continue
-            cards.append(self._card(name, value))
+            cards.append(self._card(KEYWORDS[name], *([] if value is True else [value])))
         return cards
 
-    def _scf_cards(self, params: dict[str, bool]) -> list[Card]:
+    def _warn_unused(self, values: dict[str, Any], main: str, *names: str) -> None:
+        """Warning for the parameters set by the user but without effect"""
+        for name in names:
+            value = values[name]
+            if value is None or value is False or value == type(self).model_fields[name].default:
+                continue
+            logger.warning(f"`{name}` has no effect without `{main}` -> not written")
+
+    def _scf_cards(self, values: dict[str, Any]) -> list[Card]:
         """Self-consistency: `N_self` and `P_self` are used by FDMNES only with SCF
 
         Without SCF, FDMNES still uses `R_self` (one cycle to get the Fermi level)
-        with min(Radius, 3.5) by default: it is written only if different.
+        with min(Radius, 3.5) by default: it is written only if given.
         """
-        if params.get("SCF") is True or params.get("SCF_exc") is True:  #: SCF_exc implies SCF
-            return [
-                *self._enabled(params, "SCF", "SCF_exc"),
-                *self._valued(params, R_self=self.rself, N_self=self.nself, P_self=self.pself),
-            ]
-        if self.rself == min(self.radius, 3.5):
-            return []
-        return self._valued(params, R_self=self.rself)
+        #: SCF_exc turns SCF on
+        if values["scf"] or (values["scf"] is None and values["scf_exc"]):
+            if values["rself"] is None:
+                values = values | {"rself": float(min(self.radius, 3.5))}
+            return self._cards(values, "scf", "scf_exc", "rself", "nself", "pself")
+        self._warn_unused(values, "scf", "scf_exc", "nself", "pself")
+        return self._cards(values, "rself")
 
-    def _convolution_cards(self, params: dict[str, bool]) -> list[Card]:
+    def _convolution_cards(self, values: dict[str, Any]) -> list[Card]:
         """Convolution: all its cards or none (`Conv_out` alone starts the convolution)"""
-        if params.get("Convolution") is not True:
+        names = ("ecut", "dec", "gamma_hole", "ecent", "elarg", "gamma_max", "gaussian", "estart")
+        if not values["convolution"]:
+            self._warn_unused(values, "convolution", *names)
             return []
         return [
             self._card("Convolution"),
             self._card("Conv_out", f"{self.fileout_prefix}_conv"),
-            *self._valued(params, E_cut=self.ecut),
-            *self._enabled(params, "Dec"),
-            *self._valued(
-                params,
-                Gamma_hole=self.gamma_hole,
-                Ecent=self.ecent,
-                Elarg=self.elarg,
-                Gamma_max=self.gamma_max,
-                Gaussian=self.gaussian,
-                Estart=self.estart,
-            ),
+            *self._cards(values, *names),
         ]
 
     def get_sections(self, comment: str = "", struct_type: str | None = None) -> list[Section]:
         """Get the active cards of the FDMNES input, grouped in sections"""
-        params = self.params.copy()
         structure = self.get_structure_cards(struct_type=struct_type)
-        if params.get("Atom_conf") is True:
-            logger.warning("Atom_conf requires the atomic configurations, not supported yet -> not written")
+        values = self._get_values()
         title = f"{self._xs.name}: {self.absorber.symbol} ({self.absorber.Z}) {self.edge} edge{comment}"
         return [
             Section(
@@ -587,28 +599,28 @@ class FdmnesXasInput:
                 cards=[
                     self._card("Edge", self.edge),
                     self._card("Range", self.erange),
-                    *self._enabled(params, "Energpho"),
+                    *self._cards(values, "energpho"),
                     self._card("Radius", f"{self.radius:.2f}"),
-                    *self._enabled(
-                        params,
-                        "Green",
-                        "Quadrupole",
-                        "Polarize",
-                        "TDDFT",
-                        "Memory_save",
-                        "Relativism",
-                        "Spinorbit",
-                        "Density",
-                        "Density_all",
-                        "Hedin",
-                        "SpGr_atom",
+                    *self._cards(
+                        values,
+                        "green",
+                        "quadrupole",
+                        "polarize",
+                        "tddft",
+                        "memory_save",
+                        "relativism",
+                        "spinorbit",
+                        "density",
+                        "density_all",
+                        "hedin",
+                        "spgr_atom",
+                        "vmax",
                     ),
-                    *self._valued(params, Vmax=self.vmax),
                 ],
             ),
-            Section(title="Self-consistency", cards=self._scf_cards(params)),
+            Section(title="Self-consistency", cards=self._scf_cards(values)),
             Section(title=f"Structure ({self.struct_type})", cards=structure),
-            Section(title="Convolution", cards=self._convolution_cards(params)),
+            Section(title="Convolution", cards=self._convolution_cards(values)),
         ]
 
     def get_input(
@@ -822,38 +834,10 @@ class FdmnesXasInput:
         Path
             path to the written YAML file
         """
-        def _unset(value):
-            """Map the "!" placeholder set in `__post_init__` back to None"""
-            return None if value == "!" else value
-
-        params_dict = {
-            "structpath": str(self.structpath),
-            "absorber": self.absorber.symbol,
-            "edge": self.edge,
-            "struct_type": self.struct_type,
-            "frame": self.frame,
-            "radius": self.radius,
-            "green": self.green,
-            "scf": self.scf,
-            "erange": self.erange,
-            "rself": self.rself,
-            "nself": self.nself,
-            "pself": self.pself,
-            "vmax": _unset(self.vmax),
-            "fileout_prefix": self.fileout_prefix,
-            "params": self.params,
-            "optimize": self.optimize,
-            "spacer": self.spacer,
-            "outdir": str(self.outdir) if self.outdir else None,
-            "ecut": _unset(self.ecut),
-            "ecent": self.ecent,
-            "elarg": self.elarg,
-            "gamma_hole": _unset(self.gamma_hole),
-            "gamma_max": self.gamma_max,
-            "gaussian": _unset(self.gaussian),
-            "estart": _unset(self.estart),
-            "absorber_site_only": self.absorber_site_only,
-        }
+        params_dict: dict[str, Any] = {name: getattr(self, name) for name in type(self).model_fields}
+        params_dict["structpath"] = str(self.structpath)
+        params_dict["absorber"] = self.absorber.symbol
+        params_dict["outdir"] = str(self.outdir)
 
         if yamlpath is None:
             if self._jobs:
@@ -873,7 +857,7 @@ class FdmnesXasInput:
         logger.info(f"written {jsonpath.name}")
 
         with open(yamlpath, "w") as fp:
-            yaml.dump(params_dict, fp, default_flow_style=False)
+            yaml.dump(params_dict, fp, default_flow_style=False, sort_keys=False)
         logger.info(f"written {yamlpath.name}")
         return yamlpath
 
@@ -966,6 +950,8 @@ class FdmnesXasInput:
         kwargs: dict[str, Any] = {
             k: (None if v == "!" else v) for k, v in params_dict.items()
         }
+        if kwargs.get("params") is not None:
+            kwargs = convert_old_params(kwargs)
         if record is None:
             logger.warning(
                 f"{yamlpath.name}: no `structure` record (older larixite) -> structure read from {structpath}"
@@ -993,13 +979,20 @@ class FdmnesXasInput:
             )
         xs.modifications = list(record.get("modifications", []))
         inp = cls(xs, **kwargs)
-        #: consistency check with the input file of the job
-        inpfile = yamlpath.parent / f"{inp.fileout_prefix}.inp"
-        if inpfile.is_file() and inp.get_structure() not in inpfile.read_text():
-            logger.warning(
-                f"{yamlpath.name}: the restored structure does not match the one in {inpfile.name}"
-            )
+        inp._abs_species = record.get("absorber_species")
+        inp._compare_with_file(yamlpath.parent / f"{inp.fileout_prefix}.inp")
         return inp
+
+
+    def _compare_with_file(self, inpfile: Path) -> None:
+        """Warning if the input is not the one written in the file"""
+        if not inpfile.is_file():
+            return
+        old = {card.keyword: card.lines for card in read_cards(inpfile.read_text())}
+        new = {card.keyword: card.lines for card in read_cards(self.get_input())}
+        diff = [key for key in {**old, **new} if key != "Comment" and old.get(key) != new.get(key)]
+        if diff:
+            logger.warning(f"the restored input differs from {inpfile.name}: {', '.join(diff)}")
 
 
 def struct2fdmnes(

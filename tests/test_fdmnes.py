@@ -12,7 +12,7 @@ from larixite.utils import get_logger
 from larixite.struct import get_structure
 from larixite.fdmnes import FdmnesXasInput, struct2fdmnes
 from larixite.fdmnes.cards import Card, DeprecationError, Section, render_input
-from larixite.fdmnes.input import FDMNES_DEFAULT_PARAMS, format_occupancy
+from larixite.fdmnes.input import format_occupancy
 
 from fdmnes_reference import parse_cards
 
@@ -44,24 +44,6 @@ def test_fdmnes():
             #: test the inputs writes correctly to disk into a temporary directory
             outdir = f.write_input()
             assert outdir.exists()
-
-
-def test_green_scf_sync():
-    db = get_amcsd()
-    cif = db.get_cif(4438)
-    outfile = cif.write_cif(verbose=True)
-    sg = get_structure(outfile, "Fe")
-
-    f = FdmnesXasInput(sg, absorber="Fe", green=False, scf=True, optimize=False)
-    assert f.green is False
-    assert f.scf is True
-    assert f.params["Green"] is False
-    assert f.params["SCF"] is True
-
-    f.green = True
-    f.scf = False
-    assert f.params["Green"] is True
-    assert f.params["SCF"] is False
 
 
 CIF_ZNO = Path(__file__).parent / "structs" / "ZnO_mp-2133.cif"
@@ -133,46 +115,6 @@ def test_template_removed() -> None:
         f.get_input(template="my.tmpl")  # type: ignore[arg-type]
 
 
-def test_rself_written_with_scf_exc() -> None:
-    """SCF_exc enables the SCF in FDMNES, where the default R_self is the full radius"""
-    f = FdmnesXasInput(CIF_ZNO, absorber="Zn", params={**FDMNES_DEFAULT_PARAMS, "SCF_exc": True})
-    cards = dict(parse_cards(f.get_input()))
-    assert "SCF" not in cards
-    assert cards["R_self"] == [["3.5"]]
-    assert "N_self" in cards
-
-
-def test_enabled_card_without_value_not_written() -> None:
-    f = FdmnesXasInput(CIF_ZNO, absorber="Zn")
-    f.params["Vmax"] = True
-    f.params["E_cut"] = True
-    cards = dict(parse_cards(f.get_input()))
-    assert "Vmax" not in cards
-    assert "E_cut" not in cards
-
-
-def test_params_not_shared_between_inputs() -> None:
-    """Changing the parameters of an input affects neither the others nor the defaults"""
-    defaults = FDMNES_DEFAULT_PARAMS.copy()
-    f = FdmnesXasInput(CIF_ZNO, absorber="Zn", green=True, scf=False)
-    body = _input_body(f)
-    g = FdmnesXasInput(CIF_ZNO, absorber="Zn", green=False, scf=True, vmax=-6)
-    g.params["Quadrupole"] = True
-    assert _input_body(f) == body
-    assert FdmnesXasInput(CIF_ZNO, absorber="Zn").params["Quadrupole"] is False
-    assert FDMNES_DEFAULT_PARAMS == defaults
-
-
-def test_params_given_by_user_not_modified() -> None:
-    """The dict given at creation is copied"""
-    user_params = {**FDMNES_DEFAULT_PARAMS, "Quadrupole": True}
-    before = user_params.copy()
-    f = FdmnesXasInput(CIF_ZNO, absorber="Zn", scf=True, params=user_params)
-    assert f.params["Quadrupole"] is True
-    assert f.params["SCF"] is True
-    assert user_params == before
-
-
 def test_from_yaml_roundtrip_defaults(tmp_path):
     f = FdmnesXasInput(CIF_ZNO, absorber="Zn", outdir=tmp_path)
     yamlpath = f.dump_params(tmp_path / "job_params.yaml")
@@ -180,7 +122,7 @@ def test_from_yaml_roundtrip_defaults(tmp_path):
     for key in ("vmax", "ecut", "gamma_hole", "gaussian", "estart"):
         assert params[key] is None, key
     g = FdmnesXasInput.from_yaml(yamlpath)
-    assert g.params["Vmax"] is False
+    assert g.vmax is None
     assert _input_body(g) == _input_body(f)
 
 
@@ -209,7 +151,7 @@ def test_from_yaml_legacy_placeholder(tmp_path):
     params["vmax"] = "!"  #: as written by older larixite versions
     yamlpath.write_text(yaml.dump(params))
     g = FdmnesXasInput.from_yaml(yamlpath)
-    assert g.params["Vmax"] is False
+    assert g.vmax is None
     assert _input_body(g) == _input_body(f)
 
 

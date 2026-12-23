@@ -25,9 +25,14 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Split `fdmnes.py` into a `fdmnes` package (`fdmnes/input.py`) with refactored input handling; `FdmnesXasInput` and `struct2fdmnes` remain importable from `larixite.fdmnes` as before
     - Direct `Cif_file` structure type support: a CIF can now be passed straight to FDMNES instead of only an expanded `Crystal` description
     - Added convolution parameters (`E_cut`, `Dec`, `Ecent`, `Elarg`, `Gamma_hole`, `Gamma_max`, `Gaussian`, `Estart`) and automatic `Conv_out` section in the generated input
-    - `green`/`scf` are now plain attributes kept in sync with `params["Green"]`/`params["SCF"]` (previously computed properties)
+    - The parameters of `FdmnesXasInput` are set only with its attributes, at the creation or later, one for each FDMNES card (new: `quadrupole`, `relativism`, `spinorbit`, `tddft`, `density`, `convolution`, ...): `None` = not written, `False` = off, `True` or a value = written. Wrong values and unknown names give an error immediately; `show_params()` lists them all. The `params` dictionary and `FDMNES_DEFAULT_PARAMS` are **removed** (`DeprecationError`)
+    - `FdmnesXasInput` is a pydantic model: only `structpath` and `absorber` can be given without their name
+    - `FdmnesXasInput.absorber` can be changed later: an element (`f.absorber = "Fe"`, `Z_absorber`) or the index of a single atom in the list written in the input, from 0 (`f.absorber = 0`, `Absorber`; its element and position are printed). `f.absorber` always gives the element. At the creation only an element is accepted, **not the atomic number anymore**
+    - `optimize` chooses only the parameters left at `None`: those given by the user are kept (e.g. `scf=False`, `vmax`)
+    - The edge is corrected to the FDMNES spelling (e.g. `L2,3` -> `L23`) with an info message
+    - A parameter without its main card (e.g. `nself` without SCF) gives a warning
     - Added `run_sbatch()` to submit jobs via `sbatch --parsable` and track status in `status.yaml`
-    - Added `dump_params()` / `from_yaml()` to store and restore a `FdmnesXasInput` configuration as YAML
+    - Added `dump_params()` / `from_yaml()` to store and restore a `FdmnesXasInput` configuration as YAML; `from_yaml()` warns if the restored input differs from the one of the job
     - Extended `write_sbatch()` with `nnodes`, `mem_per_cpu`, `walltime`, `constraint`, `partition` options (default `ncpus` raised from 8 to 12)
     - Removed the `get_vmax()`/`get_rself()` helper methods; `vmax`/`rself` are now rendered directly from their attribute values (also fixes `Vmax` previously always being written as `-6` regardless of the value set)
     - `write_input()` stores the structure used as pymatgen JSON (`{fileout_prefix}_struct.json`) and `from_yaml()` restores it from there, with its absorber site and modifications, without reading the source file. **Known limitation**: for `struct_type="molecule"` jobs built from a crystal with partially occupied sites, the random cluster used is not stored, so the restored one may differ
@@ -37,7 +42,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Fractional coordinates in the `Crystal` list are wrapped into [0, 1) as FDMNES does
     - `FdmnesXasInput` raises a `ValueError` if `absorber` differs from the absorber of the given `XasStructure`
     - The input file is not based on a template anymore: only the active cards are written, grouped in sections, without disabled cards and their values. `tmplpath` and `get_input(template=...)` are **removed** (`DeprecationError`); the SLURM template is not affected
-    - Without SCF, `N_self` and `P_self` (no effect) and `R_self` (if equal to the FDMNES default) are not written
+    - Without SCF, `N_self` and `P_self` (no effect) and `R_self` (unless given by the user) are not written
     - `examples/fdmnes_xas_workflow.ipynb` rewritten: full workflow, structure modifications and Mn-doped ZnO supercell
 
 ### `struct`
@@ -51,7 +56,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 ### Bug fixes
 
     - Fix `FdmnesXasInput(optimize=True)` not actually enabling `SCF` in the generated input despite logging "SCF enabled" (regression introduced during the `fdmnes` refactor, caught before release; affects the web app's FDMNES "optimize" option)
-    - Fix FDMNES parameters leaking between `FdmnesXasInput` objects: the default parameters were shared (and modified) by all the inputs created without `params`; a `params` dictionary given by the user is now copied too
+    - Fix FDMNES parameters leaking between `FdmnesXasInput` objects: the default parameters were shared (and modified) by all the inputs created without `params`
     - Fix the values of disabled FDMNES cards left in the input file: FDMNES stopped with an error (e.g. `vmax` set after the creation of the input) or read them as values of another card (e.g. `gaussian` read as `Ecent`)
     - Fix `Convolution` disabled in FDMNES inputs: the convolution was still performed because `Conv_out` was always written
     - Fix the space group in FDMNES inputs with `struct_type="crystal"`: the first setting was always written (e.g. `227:1`), even for coordinates in another one (e.g. origin choice 2 of the spinels, now `227:2`). If the cell is not in a setting of its space group (e.g. undoped supercell, shifted origin), all the atoms are written with `P1`. FDMNES refused many of these inputs, but **the results of the others are wrong** (e.g. doped supercells: Mn in ZnO had 3 O neighbours instead of 4)
