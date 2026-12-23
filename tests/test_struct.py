@@ -41,7 +41,7 @@ test_structures = (
     ("Fe3O4_cub_fracOcc_Levy2012_ICSD-183969.cif", "Fe", 0, 0.5),
     ("Fe2.646Ti.354O4_magnetite_Bosi2009_AMCSD4820.cif", "Fe", 0, 0.823),
     ("Fe2.646Ti.354O4_magnetite_Bosi2009_AMCSD4820.cif", "Fe", 1, 1),
-    ("K.87H6.13Fe2.79S2O14_jarosite_Basciano2007_AMCSD4438.cif", "Fe", 3, 1),
+    ("K.87H6.13Fe2.79S2O14_jarosite_Basciano2007_AMCSD4438.cif", "Fe", 3, 0.93),
 )
 
 

@@ -425,15 +425,14 @@ class XasStructure:
         =======
 
         occupancy: float
+            if the element is not on the site: total occupancy of the site
         """
-        if len(site.species.elements) == 1:
-            return 1
         zelems = [el.Z for el in site.species.elements]
         if elem is None:
             elem = self.absorber
         if elem.Z not in zelems:
             logger.debug(f"Element {elem.name} not in site {site}")
-            return 1
+            return float(site.species.num_atoms)
         #: first species of that element (e.g. 'Fe2+' on a 'Fe2+:0.5, Fe3+:0.5' site)
         return float(
             next(occ for sp, occ in site.species.items() if sp.symbol == elem.symbol)

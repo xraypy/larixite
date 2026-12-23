@@ -53,6 +53,8 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Fix FDMNES parameters leaking between `FdmnesXasInput` objects: the default parameters were shared (and modified) by all the inputs created without `params`; a `params` dictionary given by the user is now copied too
     - Fix the values of disabled FDMNES cards left in the input file: FDMNES stopped with an error (e.g. `vmax` set after the creation of the input) or read them as values of another card (e.g. `gaussian` read as `Ecent`)
     - Fix `Convolution` disabled in FDMNES inputs: the convolution was still performed because `Conv_out` was always written
+    - Fix the occupancies of partially occupied sites in FDMNES inputs with `struct_type="crystal"`: all the elements of a site had the occupancy of the absorber (or 1). **Results on such structures may change**; partial occupancy is treated by FDMNES
+    - `XasStructure.get_occupancy()` returns the actual occupancy also for sites with a single element or without the requested one (was always 1)
     - Fix `struct2fdmnes()` failing when the structure is given as a `Path`
     - Restore `from larixite.fdmnes import logger`, broken by the module split (used in `examples/fdmnes_xas_workflow.ipynb`)
     - Fix `cif2feffinp` docstring referring to a non-existent `cif_sites()` function: it now documents how to list valid `absorber_site` values via `cif_cluster(...).atom_sites` / `.atom_site_labels` or `get_structure(...).show_unique_sites()` (#19)

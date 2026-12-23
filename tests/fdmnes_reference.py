@@ -162,6 +162,19 @@ def intended_changes(cards: Cards) -> dict[str, str]:
     return out
 
 
+#: the occupancies of these references are wrong (fixed after 8ebe8f3): all the species of a
+#: site had the occupancy of the absorber, or 1 -> see `test_partial_occupancy_crystal`
+WRONG_OCCUPANCY = {"magnetite mixed sites", "optimize Ti L23 (TDDFT)", "jarosite", "optimize jarosite"}
+
+
+def drop_occupancy(cards: Cards) -> Cards:
+    """Cards without the occupancy (5th column) of the `Crystal` atoms"""
+    return [
+        (key, [row[:4] if key == "Crystal" and len(row) == 5 else row for row in rows])
+        for key, rows in cards
+    ]
+
+
 def _norm(rows: list[list[str]]) -> list[tuple[Any, ...]]:
     """Values as numbers when possible, rounded and independent of the row order"""
 

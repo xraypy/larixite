@@ -103,6 +103,14 @@ def wrap_frac_coord(x: float, eps: float = FDMNES_FRAC_EPS) -> float:
     return 0.0 if abs(x) < eps else x
 
 
+def format_occupancy(occ: float) -> str:
+    """Occupancy with 3 decimals, or 6 if needed (e.g. 1/3)
+
+    Rounding to 3 decimals could give more than 1 in total on a site, refused by FDMNES.
+    """
+    return f"{occ:>5.3f}" if abs(occ - round(occ, 3)) < 1e-6 else f"{occ:.6f}"
+
+
 def _clean_env():
     """Return environment without SLURM_ variables."""
     env = dict(os.environ)
@@ -427,12 +435,12 @@ class FdmnesXasInput:
                     logger.warning(
                         f"[{self._xs.label}] site {idx} has species with different Z -> {site.species_string}"
                     )
-                for elem, elstr in zip(
-                    site.species.elements, site.species_string.split(", ")
-                ):
+                #: one line per species with its own occupancy (partial occupancy is treated by FDMNES)
+                for elem, occ in site.species.items():
+                    elstr = str(elem) if site.is_ordered else f"{elem}:{occ:.4}"
                     #: fractional coordinates reduced to [0, 1) as FDMNES does (see `wrap_frac_coord`)
                     fa, fb, fc = (wrap_frac_coord(float(x)) for x in (site.a, site.b, site.c))
-                    sitestr = f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {occupancy:>5.3f} !{site.label:>4s} {wyckoff:>4s} {elstr:>4s}"
+                    sitestr = f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {format_occupancy(occ)} !{site.label:>4s} {wyckoff:>4s} {elstr:>4s}"
                     atoms.append(sitestr)
                     if idx == abs_unique and elem.Z == self._xs.absorber.Z:
                         abs_atom = len(atoms) - 1  #: the first line is the lattice

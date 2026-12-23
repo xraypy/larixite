@@ -12,7 +12,7 @@ from larixite.utils import get_logger
 from larixite.struct import get_structure
 from larixite.fdmnes import FdmnesXasInput, struct2fdmnes
 from larixite.fdmnes.cards import Card, DeprecationError, Section, render_input
-from larixite.fdmnes.input import FDMNES_DEFAULT_PARAMS
+from larixite.fdmnes.input import FDMNES_DEFAULT_PARAMS, format_occupancy
 
 from fdmnes_reference import parse_cards
 
@@ -97,6 +97,30 @@ def test_struct2fdmnes_from_path_or_text() -> None:
         assert set(out) == {"fdmfile.txt", "ZnO_cif_Zn.inp"}
         inputs.append(parse_cards(out["ZnO_cif_Zn.inp"]))
     assert inputs[0] == inputs[1] == inputs[2]
+
+
+@pytest.mark.parametrize(
+    "filename,absorber,expected",
+    [
+        #: (Z, occupancy) of the atoms on the partially occupied sites
+        ("Fe2.646Ti.354O4_magnetite_Bosi2009_AMCSD4820.cif", "Ti", [(22, 0.177), (26, 0.823)]),
+        ("Fe2.646Ti.354O4_magnetite_Bosi2009_AMCSD4820.cif", "Fe", [(22, 0.177), (26, 0.823)]),
+        ("K.87H6.13Fe2.79S2O14_jarosite_Basciano2007_AMCSD4438.cif", "Fe", [(1, 0.13), (19, 0.87), (26, 0.93)]),
+        ("Fe3O4_cub_fracOcc_Levy2012_ICSD-183969.cif", "Fe", [(26, 0.5), (26, 0.5)]),
+    ],
+)
+def test_partial_occupancy_crystal(filename: str, absorber: str, expected: list[tuple[int, float]]) -> None:
+    """Each species has its own occupancy, whatever the absorber"""
+    f = FdmnesXasInput(CIF_ZNO.parent / filename, absorber=absorber, struct_type="crystal")
+    atoms = dict(parse_cards(f.get_input()))["Crystal"][1:]
+    partial = sorted((int(row[0]), float(row[4])) for row in atoms if float(row[4]) < 1)
+    assert partial == expected
+
+
+def test_format_occupancy() -> None:
+    assert format_occupancy(1) == "1.000"
+    assert format_occupancy(0.177) == "0.177"
+    assert float(format_occupancy(1 / 3)) + float(format_occupancy(2 / 3)) <= 1
 
 
 def test_template_removed() -> None:
