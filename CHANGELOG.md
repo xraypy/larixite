@@ -69,6 +69,9 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Fix the occupancies of partially occupied sites in FDMNES inputs with `struct_type="crystal"`: all the elements of a site had the occupancy of the absorber (or 1). **Results on such structures may change**; partial occupancy is treated by FDMNES
     - Fix the sites with several oxidation states of an element (e.g. Fe2+ and Fe3+ in Fe3O4) in FDMNES inputs with `struct_type="crystal"`: one atom with the total occupancy is written. They were separate atoms and FDMNES ignored the second one, leaving the site partially empty. **Results on such structures change**
     - `XasStructure.get_occupancy()` returns the actual occupancy also for sites with a single element or without the requested one (was always 1)
+    - Web application: fix the FDMNES zip file always written with `Green`, also if not selected (the input shown in the page was correct). **The calculations from such zip files are not those requested**
+    - Web application: fix the address of the FEFF zip file failing for the uploaded CIF files, and show the link to the zip file also for them (it was only for the AMCSD entries)
+    - Web application: fix `fdmfile.txt` of the uploaded CIF files, it had not the name of the input shown in the page
     - Fix `struct2fdmnes()` failing when the structure is given as a `Path`
     - Restore `from larixite.fdmnes import logger`, broken by the module split (used in `examples/fdmnes_xas_workflow.ipynb`)
     - Fix `cif2feffinp` docstring referring to a non-existent `cif_sites()` function: it now documents how to list valid `absorber_site` values via `cif_cluster(...).atom_sites` / `.atom_site_labels` or `get_structure(...).show_unique_sites()` (#19)
