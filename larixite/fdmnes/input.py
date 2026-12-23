@@ -25,7 +25,14 @@ from pymatgen.core import __version__ as pymatgen_version, Element, Molecule, St
 from pymatgen.core.sites import Site
 from pymatgen.io.cif import CifWriter
 from larixite.struct import get_structure, get_structure_from_text, get_structure_from_pmg
-from larixite.struct.xas import ABSORBER_TAG, SiteElement, XasStructure, site_elements, site_label
+from larixite.struct.xas import (
+    ABSORBER_TAG,
+    SiteElement,
+    XasStructure,
+    site_elements,
+    site_label,
+    structs_equal,
+)
 from larixite.struct.xas_cif import XasStructureCif
 from larixite.fdmnes.cards import Card, DeprecationError, Section, read_cards, render_input
 from larixite.fdmnes.models import (
@@ -116,6 +123,46 @@ def _represent_text(dumper: yaml.Dumper, text: str) -> yaml.ScalarNode:
 _ParamsDumper.add_representer(str, _represent_text)
 
 
+#: a source file more than these levels above the job directory is outside the project
+MAX_LEVELS_UP: int = 3
+
+
+def relative_source(source: str | Path | None, jobdir: str | Path) -> str | None:
+    """Path of the source structure file relative to the job directory
+
+    None if there is no source file, or if it is outside the project: more than
+    `MAX_LEVELS_UP` levels above the job directory, or with only the root of the
+    file system in common.
+    """
+    if source is None:
+        return None
+    path, start = Path(source).resolve(), Path(jobdir).resolve()
+    try:
+        common = Path(os.path.commonpath([path, start]))
+    except ValueError:  #: different drives (Windows)
+        return None
+    if common == Path(common.anchor):
+        return None
+    if len(start.relative_to(common).parts) > MAX_LEVELS_UP:
+        return None
+    return Path(os.path.relpath(path, start)).as_posix()
+
+
+def find_source(structpath: str | None, jobdir: str | Path) -> Path | None:
+    """Source structure file of a job, from the `structpath` of its YAML file
+
+    A relative path starts from the job directory; absolute paths are those of older
+    files. If the file is not there, its copy in the job directory is used, if any.
+    The path is returned also if the file does not exist, to keep its name.
+    """
+    if structpath in (None, "None"):  #: "None" in older files
+        return None
+    jobdir = Path(jobdir).resolve()
+    path = Path(os.path.normpath(jobdir / Path(structpath).expanduser()))
+    copied = jobdir / path.name
+    return copied if copied.is_file() and not path.is_file() else path
+
+
 def _to_element(value: str | Element) -> Element:
     """Element from its symbol"""
     if isinstance(value, Element):
@@ -189,6 +236,9 @@ class FdmnesXasInput(FdmnesParams):
     _xs: XasStructure = PrivateAttr()
     _jobs: list[Path] = PrivateAttr(default_factory=list)
     _modified_cache: bool | None = PrivateAttr(default=None)
+    #: structure restored from a job not modified, compared if the source file is missing
+    _restored: Structure | Molecule | None = PrivateAttr(default=None)
+    _source_sha256: str | None = PrivateAttr(default=None)  #: from the provenance of the restored job
     _abs_iunique: bool = PrivateAttr(default=False)  #: absorber chosen by inequivalent site
     _auto_edge: bool = PrivateAttr(default=True)  #: edge chosen from the absorber
 
@@ -372,10 +422,24 @@ class FdmnesXasInput(FdmnesParams):
         return self._xs
 
     def _is_modified(self) -> bool:
-        """`self.xs.is_modified()`, cached during `write_input()`"""
+        """`self.xs.is_modified()`, cached during `write_input()`
+
+        If the source file of a restored job is missing (e.g. another machine), the
+        structure is compared with the restored one.
+        """
         if self._modified_cache is not None:
             return self._modified_cache
+        if self._restored is not None and not self._has_source():
+            return not structs_equal(self._xs.struct, self._restored)
         return self._xs.is_modified()
+
+    def _has_source(self) -> bool:
+        """True if the source structure file exists"""
+        return self._xs.filepath is not None and Path(self._xs.filepath).is_file()
+
+    def _generates_cif(self) -> bool:
+        """struct_type "cif": True if the CIF file is generated, False if the source is copied"""
+        return self._is_modified() or not self._has_source()
 
     def _cif_filename(self) -> str:
         """Name of the CIF file read by FDMNES (struct_type "cif")
@@ -383,7 +447,7 @@ class FdmnesXasInput(FdmnesParams):
         The source file name if the structure is not modified, otherwise
         `{fileout_prefix}_struct.cif` (written by `write_input()`)
         """
-        if self._is_modified():
+        if self._generates_cif():
             return f"{self.fileout_prefix}_struct.cif"
         return Path(self._xs.filepath).name
 
@@ -949,7 +1013,7 @@ class FdmnesXasInput(FdmnesParams):
         - `provenance.yaml`: write-once provenance record (see `dump_provenance()`)
         """
         self._modified_cache = None
-        modified = self._xs.is_modified()
+        modified = self._is_modified()
         if modified and not self._xs.modifications:
             logger.warning(
                 f"[{self._xs.label}] structure differs from {self._xs.filepath} but no modification is recorded (see `XasStructure.modify()`)"
@@ -985,14 +1049,14 @@ class FdmnesXasInput(FdmnesParams):
             fp.write(f"1\n{fileout_name}\n")
             logger.info(f"written {fp.name}")
         if self.struct_type is not None and "cif" in self.struct_type.lower():
-            if self._is_modified():
+            if self._generates_cif():
                 if not isinstance(self._xs.struct, Structure):
                     raise AttributeError(
                         f"[{self._xs.label}] cannot write a CIF file from a {type(self._xs.struct).__name__}"
                     )
                 cifpath = jobdir / self._cif_filename()
                 CifWriter(self._xs.struct, symprec=0.01, refine_struct=False).write_file(cifpath)
-                logger.info(f"written {cifpath.name} (modified structure)")
+                logger.info(f"written {cifpath.name}")
             else:
                 src = Path(self._xs.filepath)
                 shutil.copy2(src, jobdir)
@@ -1108,6 +1172,10 @@ class FdmnesXasInput(FdmnesParams):
         (`{fileout_prefix}_struct.json`), recorded in the `structure` key with the
         absorber site and the modifications (see `XasStructure.modify()`).
 
+        `structpath` is relative to the directory of the YAML file, or only the file
+        name if the source file is outside the project (see `relative_source()`).
+        `outdir` is not written: it depends on the machine.
+
         Parameters
         ----------
         yamlpath : str | Path | None
@@ -1121,9 +1189,8 @@ class FdmnesXasInput(FdmnesParams):
             path to the written YAML file
         """
         params_dict: dict[str, Any] = {name: getattr(self, name) for name in type(self).model_fields}
-        params_dict["structpath"] = str(self.structpath)
         params_dict["absorber"] = self.absorber.symbol
-        params_dict["outdir"] = str(self.outdir)
+        del params_dict["outdir"]
         if isinstance(self.polarize, list):
             params_dict["polarize"] = [self._model_record(pol) for pol in self.polarize]
         if isinstance(self.atom_conf, list):
@@ -1142,6 +1209,10 @@ class FdmnesXasInput(FdmnesParams):
         if isinstance(yamlpath, str):
             yamlpath = Path(yamlpath)
 
+        if self.structpath is not None:
+            params_dict["structpath"] = (
+                relative_source(self.structpath, yamlpath.parent) or self.structpath.name
+            )
         record = self._structure_record()
         params_dict["structure"] = record
         jsonpath = yamlpath.parent / record["json"]
@@ -1159,9 +1230,11 @@ class FdmnesXasInput(FdmnesParams):
         Called once by `write_input()`; not updated afterwards.
 
         Keys: `schema`, `created` (ISO 8601 local time), `structure_file`,
-        `structure_path`, `structure_sha256` (the source structure file and the
-        sha256 of its bytes, None if the structure does not come from an
-        existing file), `structure_json`, `structure_json_sha256` (the structure
+        `structure_path`, `structure_sha256` (the source structure file, its path
+        relative to the job directory and the sha256 of its bytes; the path is None
+        if the file does not exist or is outside the project, see
+        `relative_source()`; all None if the structure does not come from a
+        file), `structure_json`, `structure_json_sha256` (the structure
         used, see `dump_params()`; None if not written yet), `absorber_idx`,
         `modified` (structure differs from the source file), `modifications`,
         `code`, `code_version` (None if unknown), `larixite_version`.
@@ -1182,8 +1255,9 @@ class FdmnesXasInput(FdmnesParams):
         if structpath is not None:
             structpath = Path(structpath).resolve()
             structure_file = structpath.name
-            structure_path = str(structpath)
+            structure_sha256 = self._source_sha256
             if structpath.is_file():
+                structure_path = relative_source(structpath, jobdir)
                 structure_sha256 = hashlib.sha256(structpath.read_bytes()).hexdigest()
         record = self._structure_record()
         jsonpath = jobdir / record["json"]
@@ -1220,6 +1294,9 @@ class FdmnesXasInput(FdmnesParams):
         modifications; the source file (`structpath`) is not read. Files written by
         older versions (no `structure` key) fall back to reading `structpath`.
 
+        For a job directory (the `.inp` file is next to the YAML file), `outdir` is the
+        directory that contains it: a job written again goes next to the restored one.
+
         Parameters
         ----------
         yamlpath : str | Path
@@ -1236,7 +1313,9 @@ class FdmnesXasInput(FdmnesParams):
         with open(yamlpath) as fp:
             params_dict = yaml.safe_load(fp)
 
-        structpath = params_dict.pop("structpath")
+        jobdir = yamlpath.resolve().parent
+        recorded = params_dict.pop("structpath")
+        structpath = find_source(recorded, jobdir)
         record = params_dict.pop("structure", None)
         #: "!" placeholders (files written before they were mapped to None)
         kwargs: dict[str, Any] = {
@@ -1244,7 +1323,11 @@ class FdmnesXasInput(FdmnesParams):
         }
         if kwargs.get("params") is not None:
             kwargs = convert_old_params(kwargs)
+        if (jobdir / f"{kwargs.get('fileout_prefix')}.inp").is_file():
+            kwargs["outdir"] = jobdir.parent
         if record is None:
+            if structpath is None or not structpath.is_file():
+                structpath = Path(recorded)  #: relative to the working directory
             logger.warning(
                 f"{yamlpath.name}: no `structure` record (older larixite) -> structure read from {structpath}"
             )
@@ -1271,6 +1354,13 @@ class FdmnesXasInput(FdmnesParams):
             )
         xs.modifications = list(record.get("modifications", []))
         inp = cls(xs, **kwargs)
+        if not record.get("modified", True):
+            inp._restored = obj.copy()
+        provpath = jobdir / "provenance.yaml"
+        if provpath.is_file():
+            prov = yaml.safe_load(provpath.read_text()) or {}
+            if structpath is not None and prov.get("structure_file") == structpath.name:
+                inp._source_sha256 = prov.get("structure_sha256")
         inp._compare_with_file(yamlpath.parent / f"{inp.fileout_prefix}.inp")
         return inp
 

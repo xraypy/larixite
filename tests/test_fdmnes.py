@@ -193,8 +193,17 @@ def _write_zno_job(tmp_path, structpath=CIF_ZNO):
     return f, f.write_input()
 
 
+def _project(tmp_path):
+    """`structs/` and `sims/` directories, as in melezedb"""
+    src = tmp_path / "project" / "structs" / CIF_ZNO.name
+    src.parent.mkdir(parents=True)
+    src.write_bytes(CIF_ZNO.read_bytes())
+    return src, tmp_path / "project" / "sims"
+
+
 def test_provenance_written(tmp_path):
-    _, jobdir = _write_zno_job(tmp_path)
+    src, sims = _project(tmp_path)
+    _, jobdir = _write_zno_job(sims, structpath=src)
     provpath = jobdir / "provenance.yaml"
     assert provpath.exists()
     prov = yaml.safe_load(provpath.read_text())
@@ -205,7 +214,8 @@ def test_provenance_written(tmp_path):
     assert prov["code"] == "fdmnes"
     assert prov["larixite_version"] == larixite_version
     assert prov["structure_file"] == CIF_ZNO.name
-    assert prov["structure_path"] == str(CIF_ZNO.resolve())
+    assert prov["structure_path"] == f"../../structs/{CIF_ZNO.name}"
+    assert (jobdir / prov["structure_path"]).read_bytes() == CIF_ZNO.read_bytes()
     assert prov["structure_sha256"] == hashlib.sha256(CIF_ZNO.read_bytes()).hexdigest()
     jsonpath = jobdir / prov["structure_json"]
     assert prov["structure_json_sha256"] == hashlib.sha256(jsonpath.read_bytes()).hexdigest()
@@ -226,6 +236,82 @@ def test_provenance_no_file(tmp_path):
     prov = yaml.safe_load(f.dump_provenance(tmp_path).read_text())
     assert prov["structure_file"] == "missing.cif"
     assert prov["structure_sha256"] is None
+
+
+@pytest.mark.parametrize("struct_type", ["crystal", "molecule", "cif"])
+def test_job_without_absolute_paths(tmp_path, struct_type):
+    """a project copied to another machine: the job finds its source file"""
+    src, sims = _project(tmp_path)
+    f = FdmnesXasInput(src, absorber="Zn", struct_type=struct_type, radius=4, outdir=sims)
+    jobdir = f.write_input()
+    for path in jobdir.iterdir():
+        assert str(tmp_path) not in path.read_text(), path.name
+    params = yaml.safe_load((jobdir / "job_params.yaml").read_text())
+    assert params["structpath"] == f"../../structs/{CIF_ZNO.name}"
+    assert "outdir" not in params
+    body = _input_body(f)
+    moved = tmp_path / "elsewhere"
+    (tmp_path / "project").rename(moved)
+    g = FdmnesXasInput.from_yaml(moved / "sims" / jobdir.name / "job_params.yaml")
+    assert g.structpath == moved / "structs" / CIF_ZNO.name
+    assert g.outdir == moved / "sims"
+    assert not g.xs.is_modified()
+    assert _input_body(g) == body
+
+
+@pytest.mark.parametrize("struct_type", ["crystal", "cif"])
+def test_source_outside_the_project(tmp_path, struct_type, caplog):
+    sims = tmp_path / "a" / "b" / "c" / "sims"
+    src, _ = _project(tmp_path)
+    f = FdmnesXasInput(src, absorber="Zn", struct_type=struct_type, outdir=sims)
+    jobdir = f.write_input()
+    prov = yaml.safe_load((jobdir / "provenance.yaml").read_text())
+    params = yaml.safe_load((jobdir / "job_params.yaml").read_text())
+    assert (prov["structure_file"], prov["structure_path"]) == (CIF_ZNO.name, None)
+    assert params["structpath"] == CIF_ZNO.name
+    #: written again without the source file: still not modified, same sha256
+    g = FdmnesXasInput.from_yaml(jobdir / "job_params.yaml")
+    assert _input_body(g) == _input_body(f)
+    again = yaml.safe_load((g.write_input(outdir=tmp_path / "again") / "provenance.yaml").read_text())
+    assert (again["modified"], again["modifications"]) == (False, [])
+    assert again["structure_sha256"] == prov["structure_sha256"]
+    g.xs.struct.apply_strain(0.02)
+    assert g._is_modified()
+
+
+def test_restored_crystal_as_cif_without_source(tmp_path):
+    src, sims = _project(tmp_path)
+    jobdir = FdmnesXasInput(src, absorber="Zn", outdir=sims).write_input()
+    src.unlink()
+    g = FdmnesXasInput.from_yaml(jobdir / "job_params.yaml")
+    g.struct_type = "cif"
+    again = g.write_input(outdir=tmp_path / "again")
+    assert (again / "job_struct.cif").is_file()
+    assert "job_struct.cif" in (again / "job.inp").read_text()
+
+
+def test_restore_absolute_paths(tmp_path):
+    """YAML files written before the relative paths"""
+    src, sims = _project(tmp_path)
+    f = FdmnesXasInput(src, absorber="Zn", outdir=sims)
+    yamlpath = f.write_input() / "job_params.yaml"
+    params = yaml.safe_load(yamlpath.read_text())
+    params |= {"structpath": str(src), "outdir": "/somewhere/else"}
+    yamlpath.write_text(yaml.dump(params))
+    g = FdmnesXasInput.from_yaml(yamlpath)
+    assert (g.structpath, g.outdir) == (src, sims)
+    assert _input_body(g) == _input_body(f)
+
+
+def test_relative_source():
+    from larixite.fdmnes.input import relative_source
+
+    assert relative_source(None, "/data/p/sims/job") is None
+    assert relative_source("/data/p/structs/a.cif", "/data/p/sims/job") == "../../structs/a.cif"
+    assert relative_source("/data/p/sims/job/a.cif", "/data/p/sims/job") == "a.cif"
+    assert relative_source("/data/a.cif", "/data/1/2/job") == "../../../a.cif"
+    assert relative_source("/data/a.cif", "/data/1/2/3/job") is None
+    assert relative_source("/home/user/a.cif", "/scratch/job") is None  #: only the root in common
 
 
 def test_provenance_unchanged_by_sbatch(tmp_path):
@@ -417,6 +503,7 @@ def test_from_yaml_legacy_no_structure_record(tmp_path):
     yamlpath = jobdir / f"{f.fileout_prefix}_params.yaml"
     params = yaml.safe_load(yamlpath.read_text())
     del params["structure"]
+    params["structpath"] = str(CIF_ZNO)
     yamlpath.write_text(yaml.dump(params))
     g = FdmnesXasInput.from_yaml(yamlpath)
     assert g.xs.struct == f.xs.struct

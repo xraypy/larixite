@@ -297,7 +297,7 @@ def test_yaml(tmp_path: Path, log: pytest.LogCaptureFixture) -> None:
     f = zno(optimize=True, scf=False, gaussian=0.8, outdir=tmp_path)
     jobdir = f.write_input()
     settings = yaml.safe_load((jobdir / "job_params.yaml").read_text())
-    assert set(settings) == set(FdmnesXasInput.model_fields) | {"structure"}
+    assert set(settings) == set(FdmnesXasInput.model_fields) - {"outdir"} | {"structure"}
     assert settings["quadrupole"] is None  #: as set by the user, not optimized
     log.clear()
     g = FdmnesXasInput.from_yaml(jobdir / "job_params.yaml")
