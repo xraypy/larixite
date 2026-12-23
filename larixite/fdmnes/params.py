@@ -12,12 +12,13 @@ One attribute for each FDMNES card:
 
 import difflib
 import re
+import textwrap
 from typing import Annotated, Any
 
 import numpy as np
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
-from larixite.fdmnes.cards import DeprecationError
+from larixite.fdmnes.cards import SPACER, DeprecationError
 from larixite.utils import get_logger
 
 logger = get_logger("larixite.fdmnes")
@@ -68,6 +69,82 @@ VALID_EDGES = (
     "K", "L1", "L2", "L3", "L23", "M1", "M2", "M3", "M23", "M4", "M5", "M45",
     "N1", "N2", "N3", "N23", "N4", "N5", "N45",
 )  # fmt: skip
+
+#: cards written by larixite that are not parameters -> what to use instead
+FIXED_CARDS: dict[str, str] = {
+    "Header": "it is always written",
+    "Python": "it is always written",
+    "Comment": "use `get_input(comment=...)`",
+    "Filout": "use `fileout_prefix`",
+    "Edge": "use `edge`",
+    "Range": "use `erange`",
+    "Radius": "use `radius`",
+    "Absorber": "use `absorber`",
+    "Z_absorber": "use `absorber`",
+    "Conv_out": "use `convolution`",
+    "End": "it is always written, at the end",
+    "Jump": "it would skip the cards below",
+} | dict.fromkeys(
+    ("Spgroup", "Occupancy", "Crystal", "Crystal_t", "Cif_file", "Pdb_file", "Molecule", "Film", "Film_Cif_file",
+     "Film_Pdb_file", "Flapw"),
+    "the structure is written by larixite, see `struct_type`",
+)  # fmt: skip
+
+#: other names of these cards in FDMNES (`main.f90`, function `Traduction`, version 2026.03.10)
+ALIASES: dict[str, str] = {
+    "Energpho": "energphot enrgphot ephoton",
+    "Quadrupole": "quadripol",
+    "Polarize": "polar polarisat polarise polarised polarizat polarized",
+    "TDDFT": "td_dft td_lda tdlda xcorr",
+    "Memory_save": "biologie biology memorysav save_memo savememor",
+    "Relativism": "relat",
+    "Spinorbit": "spin_orbi",
+    "Density": "densite state_den statedens",
+    "Density_all": "densityal state_all stateall",
+    "Hedin": "hedin_lun hedinlund",
+    "Vmax": "v_intmax v_max",
+    "SCF": "self_cons selfcons",
+    "SCF_exc": "scfexc self_exc selfexc",
+    "R_self": "r_scf r_selfcon rscf rself rselfcons",
+    "N_self": "n_scf nscf nself",
+    "P_self": "p0_scf p0_self p0scf p_scf p_self0 pscf pscf0 pself pself0",
+    "Convolution": "arc",
+    "E_cut": "e_cut_imp e_cutimp e_fermi ecut ecut_imp ecutimp efermi",
+    "Ecent": "e_cent e_center e_centre ecenter ecentre",
+    "Elarg": "e_large e_width elarge ewidth",
+    "Gaussian": "gaus gauss resolutio",
+    "Estart": "e_start",
+    "Filout": "file_out fileout",
+    "Edge": "seuil soglia threshold",
+    "Range": "gamme",
+    "Radius": "raggio rayon rsort rsorte",
+    "Absorber": "absorbeur absorbor assorbito iabsorbeu",
+    "Z_absorber": "numat_abs numatabs zabsorber zabsorbeu",
+    "End": "fin fine",
+    "Crystal": "crist cristal cristallo cryst",
+    "Cif_file": "ciffile cristal_c crystal_c",
+    "Pdb_file": "cristal_p crystal_p pdbfile",
+    "Molecule": "molec molecola",
+    "Flapw": "lapw wien",
+}
+
+
+def short_keyword(text: str) -> str:
+    """Keyword as read by FDMNES: the first 9 characters, in lower case"""
+    return text.lower()[:9]
+
+
+def _managed_cards() -> dict[str, tuple[str, str]]:
+    """Cards written by larixite: {keyword read by FDMNES: (card, what to use instead)}"""
+    hints = {keyword: f"use `{name}`" for name, keyword in KEYWORDS.items()} | FIXED_CARDS
+    return {
+        short_keyword(name): (card, hint)
+        for card, hint in hints.items()
+        for name in (card, *ALIASES.get(card, "").split())
+    }
+
+
+MANAGED_CARDS = _managed_cards()
 
 #: edge used when only the shell is recognized
 SHELL_EDGES = {"K": "K", "L": "L23", "M": "M45", "N": "N45"}
@@ -157,11 +234,39 @@ def _numbers(value: Any) -> str:
     return value
 
 
+def _extra(value: Any) -> str | None:
+    """Free text with other cards: refused if it contains a card written by larixite
+
+    A line in the first column is a card, or an indented value if it does not start with
+    a letter. FDMNES ignores the indentation: all the lines are checked.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"needs a text, as written in the FDMNES input (got {value!r})")
+    lines: list[str] = []
+    for line in textwrap.dedent(value.expandtabs(4)).splitlines():
+        content = line.split("!")[0].split()
+        if not line.strip():
+            continue
+        if content:
+            card, hint = MANAGED_CARDS.get(short_keyword(content[0]), ("", ""))
+            if card:
+                raise ValueError(f"`{content[0]}` is not possible here (card {card}): {hint}")
+            if not line[0].isspace() and not line[0].isalpha():
+                line = f"{SPACER}{line}"
+            if not any(x.split("!")[0].strip() for x in lines) and not content[0][0].isalpha():
+                raise ValueError(f"needs a card before its values (got {content[0]!r})")
+        lines.append(line.rstrip())
+    return "\n".join(lines) or None
+
+
 Flag = Annotated[bool | None, BeforeValidator(_flag)]
 Value = Annotated[int | float | bool | None, BeforeValidator(_value)]
 Values = Annotated[int | float | str | bool | None, BeforeValidator(_values)]
 Positive = Annotated[int | float, BeforeValidator(_positive)]
 Numbers = Annotated[str, BeforeValidator(_numbers)]
+Extra = Annotated[str | None, BeforeValidator(_extra)]
 
 
 def first_error(err: ValidationError) -> str:
@@ -194,6 +299,8 @@ class FdmnesParams(BaseModel):
     #: output
     density: Flag = Field(None, description="density of states of the absorber")
     density_all: Flag = Field(None, description="density of states of all the atoms")
+    #: other cards
+    extra: Extra = Field(None, description="text with other FDMNES cards, written as it is")
     #: SCF
     scf: Flag = Field(None, description="self-consistent calculation")
     scf_exc: Flag = Field(None, description="self-consistent calculation of the excited absorber (turns SCF on)")

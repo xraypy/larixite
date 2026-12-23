@@ -93,6 +93,18 @@ def _clean_env():
     return env
 
 
+class _ParamsDumper(yaml.Dumper):
+    """Write a text with several lines (`extra`) as it is"""
+
+
+def _represent_text(dumper: yaml.Dumper, text: str) -> yaml.ScalarNode:
+    style = "|" if "\n" in text else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", text, style=style)
+
+
+_ParamsDumper.add_representer(str, _represent_text)
+
+
 def _to_element(value: str | Element) -> Element:
     """Element from its symbol"""
     if isinstance(value, Element):
@@ -580,6 +592,13 @@ class FdmnesXasInput(FdmnesParams):
             *self._cards(values, *names),
         ]
 
+    def _extra_cards(self) -> list[Card]:
+        """Cards given as text by the user (`extra`), with their comments"""
+        if self.extra is None:
+            return []
+        first, *lines = self.extra.splitlines()
+        return [Card(keyword=first, lines=lines)]
+
     def get_sections(self, comment: str = "", struct_type: str | None = None) -> list[Section]:
         """Get the active cards of the FDMNES input, grouped in sections"""
         structure = self.get_structure_cards(struct_type=struct_type)
@@ -619,6 +638,7 @@ class FdmnesXasInput(FdmnesParams):
                 ],
             ),
             Section(title="Self-consistency", cards=self._scf_cards(values)),
+            Section(title="Extra", cards=self._extra_cards()),
             Section(title=f"Structure ({self.struct_type})", cards=structure),
             Section(title="Convolution", cards=self._convolution_cards(values)),
         ]
@@ -857,7 +877,7 @@ class FdmnesXasInput(FdmnesParams):
         logger.info(f"written {jsonpath.name}")
 
         with open(yamlpath, "w") as fp:
-            yaml.dump(params_dict, fp, default_flow_style=False, sort_keys=False)
+            yaml.dump(params_dict, fp, Dumper=_ParamsDumper, default_flow_style=False, sort_keys=False)
         logger.info(f"written {yamlpath.name}")
         return yamlpath
 

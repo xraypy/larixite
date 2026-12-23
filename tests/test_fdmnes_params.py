@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 import yaml
-from pymatgen.core import Element
 from fdmnes_reference import parse_cards
+from pymatgen.core import Element
 
 from larixite.fdmnes import FdmnesXasInput
 from larixite.fdmnes.cards import DeprecationError
@@ -285,3 +285,67 @@ def test_show_params(capsys: pytest.CaptureFixture[str]) -> None:
     zno(quadrupole=True).show_params()
     out = "\n" + capsys.readouterr().out
     assert all(f"\n{name} " in out for name in FdmnesXasInput.model_fields)
+
+
+EXTRA = """
+    ! core hole screening
+    Screening
+       4 1 0.5  ! 4p
+    Nonexc
+    Lmax
+    2
+"""
+
+
+def test_extra(tmp_path: Path) -> None:
+    f = zno(extra=EXTRA, outdir=tmp_path)
+    lines = f.get_input().splitlines()
+    i = lines.index("! --- Extra")
+    assert lines[i + 1 : i + 7] == [
+        "! core hole screening",
+        "Screening",
+        "   4 1 0.5  ! 4p",
+        "Nonexc",
+        "Lmax",
+        "   2",
+    ]
+    assert lines[i + 7].startswith("! --- Structure")
+    new = cards(f)
+    assert (new["Screening"], new["Nonexc"], new["Lmax"]) == ([["4", "1", "0.5"]], [], [["2"]])
+    #: stored as it is, and nothing else changes
+    g = FdmnesXasInput.from_yaml(f.write_input() / "job_params.yaml")
+    assert g.extra == f.extra and parse_cards(g.get_input()) == parse_cards(f.get_input())
+    for empty in (None, "", "\n  \n"):
+        f.extra = empty
+        assert f.extra is None
+        assert parse_cards(f.get_input()) == parse_cards(zno().get_input())
+
+
+@pytest.mark.parametrize("name,card", KEYWORDS.items())
+def test_extra_refuses_the_parameters(name: str, card: str) -> None:
+    with pytest.raises(ValueError, match=f"use `{name}`"):
+        zno(extra=f"Lmax\n   2\n{card}\n   1")
+
+
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        ("Radius\n 5", "use `radius`"),
+        ("  RAYON\n 5", "use `radius`"),  #: other name
+        ("Lmax\n 2\n   radius\n 5", "use `radius`"),  #: the indentation is ignored by FDMNES
+        ("Relativistic", "use `relativism`"),  #: only 9 characters are read
+        ("Quadrupole", "use `quadrupole`"),
+        ("Crystal\n 1 1 1 90 90 90", "struct_type"),
+        ("Lmax\n 2\nEnd", "at the end"),
+        ("Fin", "at the end"),
+        ("Jump", "skip"),
+        ("0.5\nLmax", "a card before its values"),
+        (0.5, "needs a text"),
+        ({"Lmax": 2}, "needs a text"),
+    ],
+)
+def test_extra_mistakes(text: Any, match: str) -> None:
+    f = zno()
+    with pytest.raises(ValueError, match=match):
+        f.extra = text
+    assert f.extra is None
