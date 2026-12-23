@@ -2,24 +2,12 @@
 
 import pytest
 
-from fdmnes_reference import (
-    CASES,
-    WRONG_OCCUPANCY,
-    compare_cards,
-    drop_occupancy,
-    parse_cards,
-    read_reference,
-)
+from fdmnes_reference import CASES, compare_with_reference
 
 
 @pytest.mark.parametrize("name", CASES)
 def test_same_input_as_reference(name: str) -> None:
-    ref = read_reference()[name]
-    new = parse_cards(CASES[name].get_input())
-    if name in WRONG_OCCUPANCY:
-        assert compare_cards(ref, new).keys() == {"Crystal"}
-        ref, new = drop_occupancy(ref), drop_occupancy(new)
-    assert compare_cards(ref, new) == {}
+    assert compare_with_reference(name) == {}
 
 
 @pytest.mark.parametrize("name", CASES)

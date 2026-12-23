@@ -45,6 +45,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Migration of coordination environment analysis and visualization from `struct2xas` into separate modules `analyze` and `visualize` (new `py3Dmol`-based 3D visualization, new `pyproject.toml` dependency)
     - Added `XasStructure.modify()` to modify a structure with a function or a pymatgen Transformation, recording a note in `modifications`; `is_modified()` compares the structure with its source file
     - Added `get_structure_from_pmg()` to get a `XasStructure` from a pymatgen `Structure` or `Molecule`, and `read_pmg_structure()` to read a CIF/XYZ file into a pymatgen object
+    - `XasStructureCif.space_group` gives the setting in which the structure is described; added `space_group_setting` (None if the cell is not in a setting of its space group). `spglib` added as explicit dependency (already installed by `pymatgen`)
     - The absorber atom is identified by a site property, so it is followed when the structure is modified (sites reordered, removed, substituted or copied in a supercell); added `absorber_unique_idx`
 
 ### Bug fixes
@@ -53,6 +54,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Fix FDMNES parameters leaking between `FdmnesXasInput` objects: the default parameters were shared (and modified) by all the inputs created without `params`; a `params` dictionary given by the user is now copied too
     - Fix the values of disabled FDMNES cards left in the input file: FDMNES stopped with an error (e.g. `vmax` set after the creation of the input) or read them as values of another card (e.g. `gaussian` read as `Ecent`)
     - Fix `Convolution` disabled in FDMNES inputs: the convolution was still performed because `Conv_out` was always written
+    - Fix the space group in FDMNES inputs with `struct_type="crystal"`: the first setting was always written (e.g. `227:1`), even for coordinates in another one (e.g. origin choice 2 of the spinels, now `227:2`). If the cell is not in a setting of its space group (e.g. undoped supercell, shifted origin), all the atoms are written with `P1`. FDMNES refused many of these inputs, but **the results of the others are wrong** (e.g. doped supercells: Mn in ZnO had 3 O neighbours instead of 4)
     - Fix the occupancies of partially occupied sites in FDMNES inputs with `struct_type="crystal"`: all the elements of a site had the occupancy of the absorber (or 1). **Results on such structures may change**; partial occupancy is treated by FDMNES
     - `XasStructure.get_occupancy()` returns the actual occupancy also for sites with a single element or without the requested one (was always 1)
     - Fix `struct2fdmnes()` failing when the structure is given as a `Path`

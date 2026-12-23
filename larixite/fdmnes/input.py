@@ -22,7 +22,7 @@ import subprocess
 from pymatgen.core import __version__ as pymatgen_version, Element, Molecule, Structure
 from pymatgen.io.cif import CifWriter
 from larixite.struct import get_structure, get_structure_from_text, get_structure_from_pmg
-from larixite.struct.xas import ABSORBER_TAG, XasStructure
+from larixite.struct.xas import ABSORBER_TAG, XasStructure, site_label
 from larixite.struct.xas_cif import XasStructureCif
 from larixite.fdmnes.cards import Card, DeprecationError, Section, render_input
 from larixite.utils import get_logger, isotime, read_textfile
@@ -409,14 +409,26 @@ class FdmnesXasInput:
             raise AttributeError(errmsg)
         logger.debug(f"Generating structure section for {struct_type}")
         if "crys" in struct_type.lower():
-            #: space group
-            spgrp = self._xs.space_group
-            if spgrp == 1:  #: FDMNES doesn't recognize 1 as a space group -> `P1`
-                spgrp = "P1"
-            if spgrp == 2:  #: FDMNES doesn't recognize 2 as a space group -> `P-1`
-                spgrp = "P-1"
+            #: space group and list of atoms (only the inequivalent ones, except for `P1`)
+            if self._xs.space_group_setting is None:
+                logger.info(
+                    f"[{self._xs.label}] the cell is not in a setting of space group {self._xs.space_group} (e.g. supercell) -> `P1` with all the atoms"
+                )
+                spgrp: int | str = "P1"
+                sites = self._all_sites()
+            else:
+                spgrp = self._xs.space_group
+                #: FDMNES doesn't recognize 1 and 2 as space groups
+                spgrp = {1: "P1", 2: "P-1"}.get(spgrp, spgrp)
+                sites = self._xs.unique_sites
             #: crystal
-            abs_unique = self._xs.absorber_unique_idx if self.absorber_site_only else None
+            abs_idx: int | None = None  #: index of the absorber in `sites`
+            if self.absorber_site_only:
+                abs_idx = (
+                    self._xs.absorber_unique_idx
+                    if sites is self._xs.unique_sites
+                    else self._xs.absorber_idx
+                )
             abs_atom: int | None = None  #: number of the absorber atom in the `Crystal` list
             lattice = self._xs.sym_struct.lattice
             atoms: list[str] = [
@@ -429,7 +441,7 @@ class FdmnesXasInput:
                 occupancy,
                 len_sites,
                 wyckoff,
-            ) in self._xs.unique_sites:
+            ) in sites:
                 zelems = [elem.Z for elem in site.species.elements]
                 if not len(set(zelems)) == 1:
                     logger.warning(
@@ -442,10 +454,10 @@ class FdmnesXasInput:
                     fa, fb, fc = (wrap_frac_coord(float(x)) for x in (site.a, site.b, site.c))
                     sitestr = f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {format_occupancy(occ)} !{site.label:>4s} {wyckoff:>4s} {elstr:>4s}"
                     atoms.append(sitestr)
-                    if idx == abs_unique and elem.Z == self._xs.absorber.Z:
+                    if idx == abs_idx and elem.Z == self._xs.absorber.Z:
                         abs_atom = len(atoms) - 1  #: the first line is the lattice
             #: absorber: all sites of the absorbing element, or only the site of the absorber atom
-            if abs_unique is None:
+            if abs_idx is None:
                 absorber = self._card("Z_absorber", self.absorber.Z)
             elif abs_atom is not None:
                 absorber = self._card("Absorber", abs_atom)
@@ -489,6 +501,15 @@ class FdmnesXasInput:
         errmsg = f"Structure type `{struct_type}` not supported"
         logger.error(errmsg)
         raise AttributeError(errmsg)
+
+    def _all_sites(self) -> list[tuple]:
+        """All the sites of the structure, in the same form as `XasStructure.unique_sites`"""
+        wyckoffs = {idx: wyckoff for idx, *_, wyckoff in self._xs.unique_sites}
+        sites: list[tuple] = []
+        for i, site in enumerate(self._xs.struct):
+            unique = self._xs.unique_map[site_label(site)] - 1
+            sites.append((i, site, i, self._xs.get_occupancy(site), 1, wyckoffs[unique]))
+        return sites
 
     def _card(self, keyword: str, *values: object) -> Card:
         """Card with its values, one per line, indented by `self.spacer`"""

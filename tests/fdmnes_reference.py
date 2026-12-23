@@ -136,7 +136,7 @@ def parse_cards(text: str) -> Cards:
 
 def read_reference() -> dict[str, Cards]:
     data = json.loads(REFERENCE.read_text())
-    return {name: [(key, rows) for key, rows in cards] for name, cards in data.items()}
+    return {name: fix_origin([(key, rows) for key, rows in cards]) for name, cards in data.items()}
 
 
 #: cards belonging to the convolution
@@ -165,6 +165,14 @@ def intended_changes(cards: Cards) -> dict[str, str]:
 #: the occupancies of these references are wrong (fixed after 8ebe8f3): all the species of a
 #: site had the occupancy of the absorber, or 1 -> see `test_partial_occupancy_crystal`
 WRONG_OCCUPANCY = {"magnetite mixed sites", "optimize Ti L23 (TDDFT)", "jarosite", "optimize jarosite"}
+
+
+def fix_origin(cards: Cards) -> Cards:
+    """Correct the space group of the spinels: origin choice 1 was written instead of 2
+
+    (fixed after 8ebe8f3, see `test_space_group.py`)
+    """
+    return [(key, [["227:2"]] if rows == [["227:1"]] else rows) for key, rows in cards]
 
 
 def drop_occupancy(cards: Cards) -> Cards:
@@ -206,3 +214,11 @@ def compare_cards(ref: Cards, new: Cards) -> dict[str, str]:
         if key not in refd:
             diff[key] = "added"
     return diff
+
+
+def compare_with_reference(name: str) -> dict[str, str]:
+    """Unexpected differences between the input generated now and its reference"""
+    ref, new = read_reference()[name], parse_cards(CASES[name].get_input())
+    if name in WRONG_OCCUPANCY:
+        ref, new = drop_occupancy(ref), drop_occupancy(new)
+    return compare_cards(ref, new)
