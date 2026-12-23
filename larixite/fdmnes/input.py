@@ -14,6 +14,7 @@ import hashlib
 import time
 from copy import deepcopy
 from typing import Any
+import numpy as np
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from pathlib import Path
@@ -28,6 +29,15 @@ from larixite.struct import get_structure, get_structure_from_text, get_structur
 from larixite.struct.xas import ABSORBER_TAG, XasStructure, site_label
 from larixite.struct.xas_cif import XasStructureCif
 from larixite.fdmnes.cards import Card, DeprecationError, Section, read_cards, render_input
+from larixite.fdmnes.models import (
+    CardModel,
+    Polarization,
+    Screening,
+    default_screening_orbital,
+    fdmnes_configuration,
+    first_error,
+    parse_orbital,
+)
 from larixite.fdmnes.params import (
     KEYWORDS,
     REMOVED_PARAMS,
@@ -36,7 +46,6 @@ from larixite.fdmnes.params import (
     convert_old_params,
     correct_edge,
     default_edge,
-    first_error,
 )
 from larixite.utils import get_logger, isotime, read_textfile
 from larixite.version import __version__ as larixite_version
@@ -566,6 +575,67 @@ class FdmnesXasInput(FdmnesParams):
                 continue
             logger.warning(f"`{name}` has no effect without `{main}` -> not written")
 
+    def _unit_vector(self, vector: tuple[float, ...], basis: str) -> np.ndarray:
+        """Cartesian unit vector of a direction (without a lattice, [uvw] = x, y, z)"""
+        cart = np.array(vector, dtype=float)
+        if basis == "uvw" and isinstance(self._xs.struct, Structure):
+            cart = cart @ self._xs.struct.lattice.matrix
+        return cart / np.linalg.norm(cart)
+
+    def _fdmnes_vector(self, cart: np.ndarray) -> np.ndarray:
+        """Components of a vector as read by FDMNES: along the *normalized* axes of the cell
+
+        The axes are not orthogonal in general, e.g. in a hexagonal cell. A molecule is
+        written in a cubic cell: cartesian components.
+        """
+        if "mol" in self.struct_type.lower() or not isinstance(self._xs.struct, Structure):
+            return cart
+        lattice = self._xs.struct.lattice
+        axes = lattice.matrix / np.array(lattice.abc)[:, None]
+        return np.linalg.solve(axes.T, cart)
+
+    def _polarize_cards(self, values: dict[str, Any]) -> list[Card]:
+        """Polarizations: one per line, `e [k] [weight]` (circular: `e` is zero)"""
+        pols: list[Polarization] | bool | None = values["polarize"]
+        if not isinstance(pols, list):
+            return self._cards(values, "polarize")
+        weighted = any(pol.weight is not None for pol in pols)
+        lines: list[str] = []
+        for pol in pols:
+            e = np.zeros(3) if pol.e is None else self._unit_vector(pol.e, pol.basis)
+            k = None if pol.k is None else self._unit_vector(pol.k, pol.basis)
+            if k is not None and abs(e @ k) > np.sin(np.radians(1)):
+                angle = np.degrees(np.arccos(np.clip(e @ k, -1, 1)))
+                raise ValueError(f"polarize: `e` and `k` must be perpendicular, not at {angle:.1f} degrees: {pol!r}")
+            if k is None and values["quadrupole"]:
+                logger.warning(f"without `k` the quadrupole transitions are not calculated: {pol!r}")
+            numbers = [*self._fdmnes_vector(e), *([] if k is None else self._fdmnes_vector(k))]
+            text = " ".join(f"{x + 0.0:.8f}" for x in np.round(numbers, 8))
+            if weighted:
+                text += f" {pol.weight or 0}"
+            lines.append(f"{self.spacer}{text} ! {pol!r}")
+        return [Card(keyword=KEYWORDS["polarize"], lines=lines)]
+
+    def _screening_cards(self, values: dict[str, Any]) -> list[Card]:
+        """Screening of the core hole: `[n l] charge`"""
+        value: Screening | int | float | bool | None = values["screening"]
+        if value is None or value is False:
+            return []
+        screening = value if isinstance(value, Screening) else Screening(charge=value)
+        orbital = screening.orbital or default_screening_orbital(self.absorber.Z)
+        n, l = parse_orbital(orbital)
+        occupied = fdmnes_configuration(self.absorber.Z)
+        if occupied.get(orbital, 0) + screening.charge > 2 * (2 * l + 1):
+            logger.warning(
+                f"screening: the {orbital} orbital of {self.absorber.symbol} has no place for {screening.charge} electrons, "
+                f"FDMNES may stop -> give another one, e.g. Screening(orbital='{max(int(x[0]) for x in occupied)}p', charge=0.5)"
+            )
+        excited = values["scf_exc"] or any("excited" in line.lower() for line in (self.extra or "").splitlines())
+        if self.edge[1:] not in ("", "1") and not excited:
+            logger.warning(f"screening: no effect at the {self.edge} edge, FDMNES does not include the core hole")
+        numbers = [screening.charge] if screening.orbital is None else [n, l, screening.charge]
+        return [self._card(KEYWORDS["screening"], " ".join(str(x) for x in numbers))]
+
     def _scf_cards(self, values: dict[str, Any]) -> list[Card]:
         """Self-consistency: `N_self` and `P_self` are used by FDMNES only with SCF
 
@@ -624,7 +694,6 @@ class FdmnesXasInput(FdmnesParams):
                         values,
                         "green",
                         "quadrupole",
-                        "polarize",
                         "tddft",
                         "memory_save",
                         "relativism",
@@ -635,6 +704,8 @@ class FdmnesXasInput(FdmnesParams):
                         "spgr_atom",
                         "vmax",
                     ),
+                    *self._polarize_cards(values),
+                    *self._screening_cards(values),
                 ],
             ),
             Section(title="Self-consistency", cards=self._scf_cards(values)),
@@ -835,6 +906,11 @@ class FdmnesXasInput(FdmnesParams):
             logger.error(f"FAILED to submit job {self.fileout_prefix}: {e}")
             return None
 
+    @staticmethod
+    def _model_record(model: CardModel) -> dict[str, Any]:
+        """Content of a parameter with several values, for the YAML"""
+        return model.model_dump(mode="json", exclude_defaults=True)
+
     def dump_params(self, yamlpath: str | Path | None = None) -> Path:
         """Dump input parameters to a YAML file
 
@@ -858,6 +934,10 @@ class FdmnesXasInput(FdmnesParams):
         params_dict["structpath"] = str(self.structpath)
         params_dict["absorber"] = self.absorber.symbol
         params_dict["outdir"] = str(self.outdir)
+        if isinstance(self.polarize, list):
+            params_dict["polarize"] = [self._model_record(pol) for pol in self.polarize]
+        if isinstance(self.screening, Screening):
+            params_dict["screening"] = self._model_record(self.screening)
 
         if yamlpath is None:
             if self._jobs:
@@ -877,7 +957,7 @@ class FdmnesXasInput(FdmnesParams):
         logger.info(f"written {jsonpath.name}")
 
         with open(yamlpath, "w") as fp:
-            yaml.dump(params_dict, fp, Dumper=_ParamsDumper, default_flow_style=False, sort_keys=False)
+            yaml.dump(params_dict, fp, Dumper=_ParamsDumper, default_flow_style=None, sort_keys=False)
         logger.info(f"written {yamlpath.name}")
         return yamlpath
 

@@ -29,6 +29,8 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - `FdmnesXasInput` is a pydantic model: only `structpath` and `absorber` can be given without their name
     - `FdmnesXasInput.absorber` can be changed later: an element (`f.absorber = "Fe"`, `Z_absorber`) or the index of a single atom in the list written in the input, from 0 (`f.absorber = 0`, `Absorber`; its element and position are printed). `f.absorber` always gives the element. At the creation only an element is accepted, **not the atomic number anymore**
     - Added `FdmnesXasInput.extra`: text with other FDMNES cards (e.g. `Lmax`), written as it is before the structure and stored in the YAML. A card already written by larixite is refused, also with the other names accepted by FDMNES (e.g. `Rayon` for `Radius`)
+    - Added polarized calculations: `polarize=True` (all the independent polarizations) or a list of `Polarization` (linear or circular, wave vector, weight). The directions are given along the lattice ([uvw], default) or in cartesian coordinates, and converted to the FDMNES axes
+    - Added the screening of the core hole: `screening=0.5` or `Screening(orbital="4p", charge=0.5)`
     - `optimize` chooses only the parameters left at `None`: those given by the user are kept (e.g. `scf=False`, `vmax`)
     - The edge is corrected to the FDMNES spelling (e.g. `L2,3` -> `L23`) with an info message
     - A parameter without its main card (e.g. `nself` without SCF) gives a warning

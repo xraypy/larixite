@@ -16,9 +16,10 @@ import textwrap
 from typing import Annotated, Any
 
 import numpy as np
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from larixite.fdmnes.cards import SPACER, DeprecationError
+from larixite.fdmnes.models import Polarization, Screening, to_number
 from larixite.utils import get_logger
 
 logger = get_logger("larixite.fdmnes")
@@ -49,6 +50,7 @@ KEYWORDS: dict[str, str] = {
     "hedin": "Hedin",
     "spgr_atom": "SpGr_atom",
     "vmax": "Vmax",
+    "screening": "Screening",
     "scf": "SCF",
     "scf_exc": "SCF_exc",
     "rself": "R_self",
@@ -103,6 +105,7 @@ ALIASES: dict[str, str] = {
     "Density_all": "densityal state_all stateall",
     "Hedin": "hedin_lun hedinlund",
     "Vmax": "v_intmax v_max",
+    "Screening": "ecrantage",
     "SCF": "self_cons selfcons",
     "SCF_exc": "scfexc self_exc selfexc",
     "R_self": "r_scf r_selfcon rscf rself rselfcons",
@@ -183,27 +186,8 @@ def _flag(value: Any) -> Any:
     raise ValueError(f"must be True, False or None (got {value!r})")
 
 
-def _to_number(value: Any) -> int | float:
-    """Number from a number or a text (an integer stays an integer)"""
-    if isinstance(value, (bool, np.bool_)) or value is None:
-        raise ValueError(f"needs a number (got {value!r})")
-    if isinstance(value, np.generic):
-        value = value.item()
-    if isinstance(value, str):
-        try:
-            value = int(value)
-        except ValueError:
-            try:
-                value = float(value)
-            except ValueError:
-                raise ValueError(f"needs a number (got {value!r})") from None
-    if not isinstance(value, (int, float)) or not np.isfinite(value):
-        raise ValueError(f"needs a number (got {value!r})")
-    return value
-
-
 def _positive(value: Any) -> int | float:
-    number = _to_number(value)
+    number = to_number(value)
     if number <= 0:
         raise ValueError(f"needs a positive number (got {value!r})")
     return number
@@ -213,14 +197,14 @@ def _value(value: Any) -> Any:
     """Card with a number, which can be switched off (None or False)"""
     if value is None or value is False:
         return value
-    return _to_number(value)
+    return to_number(value)
 
 
 def _values(value: Any) -> Any:
     """As `_value()`, or a text with several numbers (e.g. `Gamma_hole` "1.5 1." for L23)"""
     if isinstance(value, str) and len(value.split()) > 1:
         for item in value.split():
-            _to_number(item)
+            to_number(item)
         return value.strip()
     return _value(value)
 
@@ -230,7 +214,7 @@ def _numbers(value: Any) -> str:
     if not isinstance(value, str) or not value.split():
         raise ValueError(f"needs a text with numbers, e.g. '-10. 0.25 60.' (got {value!r})")
     for item in value.split():
-        _to_number(item)
+        to_number(item)
     return value
 
 
@@ -261,19 +245,40 @@ def _extra(value: Any) -> str | None:
     return "\n".join(lines) or None
 
 
+def _polarize(value: Any) -> Any:
+    """On/off, or a list of polarizations (also as dictionaries, from the YAML)"""
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return _flag(value)
+    items = [value] if isinstance(value, (Polarization, dict)) else value
+    if not isinstance(items, (list, tuple)) or not items:
+        raise ValueError(f"needs True, or one or more Polarization(...) (got {value!r})")
+    out: list[Polarization] = []
+    for item in items:
+        if isinstance(item, dict):
+            item = Polarization(**item)
+        if not isinstance(item, Polarization):
+            raise ValueError(f"needs True, or one or more Polarization(...) (got {item!r})")
+        out.append(item)
+    return out
+
+
+def _screening(value: Any) -> Any:
+    """Charge of the screening, or a Screening (also as a dictionary, from the YAML)"""
+    if value is None or value is False or isinstance(value, Screening):
+        return value
+    return Screening(**value) if isinstance(value, dict) else Screening(charge=value).charge
+
+
 Flag = Annotated[bool | None, BeforeValidator(_flag)]
 Value = Annotated[int | float | bool | None, BeforeValidator(_value)]
 Values = Annotated[int | float | str | bool | None, BeforeValidator(_values)]
 Positive = Annotated[int | float, BeforeValidator(_positive)]
 Numbers = Annotated[str, BeforeValidator(_numbers)]
 Extra = Annotated[str | None, BeforeValidator(_extra)]
+Polarize = Annotated[bool | list[Polarization] | None, BeforeValidator(_polarize)]
+ScreeningValue = Annotated[Screening | int | float | bool | None, BeforeValidator(_screening)]
 
 
-def first_error(err: ValidationError) -> str:
-    """Short text of a pydantic error: `name: message`"""
-    info = err.errors()[0]
-    name = ".".join(str(x) for x in info["loc"])
-    return f"{name}: {info['msg'].removeprefix('Value error, ')}"
 
 
 class FdmnesParams(BaseModel):
@@ -295,7 +300,12 @@ class FdmnesParams(BaseModel):
     spinorbit: Flag = Field(None, description="spin-orbit coupling (4-8 times longer)")
     hedin: Flag = Field(None, description="Hedin-Lundqvist exchange-correlation potential")
     spgr_atom: Flag = Field(None, description="symmetry of the atoms from the space group")
-    polarize: Flag = Field(None, description="polarized spectra")
+    polarize: Polarize = Field(
+        None, description="polarized spectra: True (all the independent ones) or a list of Polarization"
+    )
+    screening: ScreeningValue = Field(
+        None, description="charge screening the core hole: a number, or Screening(orbital, charge)"
+    )
     #: output
     density: Flag = Field(None, description="density of states of the absorber")
     density_all: Flag = Field(None, description="density of states of all the atoms")
@@ -347,6 +357,8 @@ def convert_old_params(settings: dict[str, Any]) -> dict[str, Any]:
     params: dict[str, bool] = new.pop("params")
     off = False if new.get("optimize") else None
     for name, keyword in KEYWORDS.items():
+        if name == "screening":  #: it was never written
+            continue
         on = params.get(keyword) is True
         default = FdmnesParams.model_fields[name].default
         if name == "rself":

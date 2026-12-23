@@ -9,7 +9,7 @@ import yaml
 from fdmnes_reference import parse_cards
 from pymatgen.core import Element
 
-from larixite.fdmnes import FdmnesXasInput
+from larixite.fdmnes import FdmnesXasInput, Polarization, Screening
 from larixite.fdmnes.cards import DeprecationError
 from larixite.fdmnes.params import KEYWORDS, correct_edge
 from larixite.struct import get_structure
@@ -288,9 +288,9 @@ def test_show_params(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 EXTRA = """
-    ! core hole screening
-    Screening
-       4 1 0.5  ! 4p
+    ! Hubbard correction
+    Hubbard_z
+       30 5.0  ! eV
     Nonexc
     Lmax
     2
@@ -302,16 +302,16 @@ def test_extra(tmp_path: Path) -> None:
     lines = f.get_input().splitlines()
     i = lines.index("! --- Extra")
     assert lines[i + 1 : i + 7] == [
-        "! core hole screening",
-        "Screening",
-        "   4 1 0.5  ! 4p",
+        "! Hubbard correction",
+        "Hubbard_z",
+        "   30 5.0  ! eV",
         "Nonexc",
         "Lmax",
         "   2",
     ]
     assert lines[i + 7].startswith("! --- Structure")
     new = cards(f)
-    assert (new["Screening"], new["Nonexc"], new["Lmax"]) == ([["4", "1", "0.5"]], [], [["2"]])
+    assert (new["Hubbard_z"], new["Nonexc"], new["Lmax"]) == ([["30", "5.0"]], [], [["2"]])
     #: stored as it is, and nothing else changes
     g = FdmnesXasInput.from_yaml(f.write_input() / "job_params.yaml")
     assert g.extra == f.extra and parse_cards(g.get_input()) == parse_cards(f.get_input())
@@ -337,6 +337,7 @@ def test_extra_refuses_the_parameters(name: str, card: str) -> None:
         ("Quadrupole", "use `quadrupole`"),
         ("Crystal\n 1 1 1 90 90 90", "struct_type"),
         ("Lmax\n 2\nEnd", "at the end"),
+        ("Ecrantage\n 0.5", "use `screening`"),
         ("Fin", "at the end"),
         ("Jump", "skip"),
         ("0.5\nLmax", "a card before its values"),
@@ -349,3 +350,125 @@ def test_extra_mistakes(text: Any, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         f.extra = text
     assert f.extra is None
+
+
+def vectors(f: FdmnesXasInput) -> list[list[float]]:
+    return [[float(x) for x in row] for row in cards(f)["Polarize"]]
+
+
+def test_polarize_directions() -> None:
+    """Hexagonal cell: components along the normalized, non orthogonal axes"""
+    a, c = 3.28910296, 5.306821
+    norm = (a**2 + c**2) ** 0.5
+    pols = [
+        Polarization(e=(0, 0, 2)),
+        Polarization(e=(1, 0, 1)),
+        Polarization(e=(1, 2, 0)),  #: y axis
+        Polarization(e=(0, 1, 0), basis="cartesian"),
+    ]
+    y = [3**-0.5, 2 * 3**-0.5, 0]  #: FDMNES manual, section "Polarization and dichroism"
+    for struct_type in ("crystal", "cif"):
+        rows = vectors(zno(polarize=pols, struct_type=struct_type))
+        for row, expected in zip(rows, [[0, 0, 1], [a / norm, 0, c / norm], y, y], strict=True):
+            assert row == pytest.approx(expected, abs=1e-6)
+    #: molecule: cartesian
+    rows = vectors(zno(polarize=pols, struct_type="molecule", radius=3))
+    assert rows[1] == pytest.approx([a / norm, 0, c / norm], abs=1e-6)
+    assert rows[2] == pytest.approx([0, 1, 0], abs=1e-6) and rows[3] == pytest.approx([0, 1, 0], abs=1e-6)
+    f = FdmnesXasInput(VO6, absorber="V", polarize=Polarization(e=(1, 1, 0)))
+    assert vectors(f)[0] == pytest.approx([2**-0.5, 2**-0.5, 0], abs=1e-6)
+
+
+def test_polarize_lines() -> None:
+    f = zno(polarize=True)
+    assert vectors(f) == []
+    f.polarize = [Polarization(circular=True, k=(0, 0, 1)), Polarization(e=(0, 0, 1), k=(1, 0, 0))]
+    assert vectors(f) == [[0, 0, 0, 0, 0, 1], [0, 0, 1, 1, 0, 0]]
+    f.polarize = [Polarization(e=(1, 0, 0), weight=2), Polarization(e=(0, 0, 1))]
+    assert vectors(f) == [[1, 0, 0, 2], [0, 0, 1, 0]]
+    f.polarize = [Polarization(e=(1, 0, 0), k=(1, 1, 0))]
+    with pytest.raises(ValueError, match="perpendicular, not at 60.0 degrees"):
+        f.get_input()
+
+
+def test_polarize_quadrupole_warning(log: pytest.LogCaptureFixture) -> None:
+    f = zno(polarize=[Polarization(e=(1, 0, 0))])
+    f.get_input()
+    assert not log.records
+    f.quadrupole = True
+    f.get_input()
+    assert "without `k` the quadrupole transitions are not calculated" in log.text
+
+
+@pytest.mark.parametrize(
+    "options,match",
+    [
+        ({}, "needs the electric field"),
+        ({"e": (0, 0, 0)}, "e: the vector is zero"),
+        ({"e": (0, 1)}, "e: needs 3 numbers"),
+        ({"e": "001"}, "e: needs 3 numbers"),
+        ({"circular": True}, "needs the direction of the beam"),
+        ({"circular": True, "e": (1, 0, 0), "k": (0, 0, 1)}, "has no `e`"),
+        ({"e": (1, 0, 0), "weight": -1}, "negative"),
+        ({"e": (1, 0, 0), "basis": "hkl"}, "basis"),
+        ({"e": (1, 0, 0), "q": (0, 0, 1)}, "q: "),
+    ],
+)
+def test_polarization_mistakes(options: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        Polarization(**options)
+
+
+@pytest.mark.parametrize("value", [1, "x", [], [(0, 0, 1)], [True]])
+def test_polarize_mistakes(value: Any) -> None:
+    with pytest.raises(ValueError, match="polarize: needs True, or one or more Polarization"):
+        zno(polarize=value)
+
+
+def test_screening(log: pytest.LogCaptureFixture) -> None:
+    f = FdmnesXasInput(FE3O4, absorber="Fe", screening=0.5)
+    assert cards(f)["Screening"] == [["0.5"]]
+    f.screening = Screening(orbital="4P", charge=1)
+    assert cards(f)["Screening"] == [["4", "1", "1"]]
+    f.screening = 0  #: a value, not off
+    assert cards(f)["Screening"] == [["0"]]
+    assert "screening" not in log.text
+    f.edge = "L3"
+    f.get_input()
+    assert "no effect at the L3 edge" in log.text
+    log.clear()
+    f.scf_exc = True
+    f.get_input()
+    assert "screening" not in log.text
+
+
+def test_screening_full_orbital(log: pytest.LogCaptureFixture) -> None:
+    zno(screening=0.5).get_input()
+    assert "the 3d orbital of Zn has no place for 0.5 electrons" in log.text and "'4p'" in log.text
+    log.clear()
+    zno(screening=Screening(orbital="4p", charge=0.5)).get_input()
+    #: Cu is 3d9 4s2 in FDMNES
+    FdmnesXasInput(STRUCTS / "CuO6_D4h.xyz", absorber="Cu", screening=0.5).get_input()
+    assert not log.records
+
+
+@pytest.mark.parametrize(
+    "value,match",
+    [("a lot", "screening: charge: needs a number"), (True, "needs a number"), (-0.5, "negative"), ({"charge": 1, "orbital": "3f"}, "not an orbital")],
+)
+def test_screening_mistakes(value: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        zno(screening=value)
+
+
+def test_models_in_yaml(tmp_path: Path) -> None:
+    """The YAML contains what the user wrote, not the converted values"""
+    pols = [Polarization(e=(1, 0, 1), k=(0, 1, 0), basis="cartesian", weight=0.5), Polarization(circular=True, k=(0, 0, 1))]
+    f = zno(polarize=pols, screening=Screening(orbital="4p", charge=0.5), outdir=tmp_path)
+    yamlpath = f.write_input() / "job_params.yaml"
+    settings = yaml.safe_load(yamlpath.read_text())
+    assert settings["polarize"][1] == {"k": [0, 0, 1], "circular": True}
+    assert settings["screening"] == {"orbital": "4p", "charge": 0.5}
+    g = FdmnesXasInput.from_yaml(yamlpath)
+    assert g.polarize == pols and g.screening == f.screening
+    assert parse_cards(g.get_input()) == parse_cards(f.get_input())
