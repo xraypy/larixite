@@ -9,7 +9,7 @@ import yaml
 from fdmnes_reference import parse_cards
 from pymatgen.core import Element
 
-from larixite.fdmnes import FdmnesXasInput, Polarization, Screening
+from larixite.fdmnes import Atom, AtomConf, FdmnesXasInput, Polarization, Screening
 from larixite.fdmnes.cards import DeprecationError
 from larixite.fdmnes.params import KEYWORDS, correct_edge
 from larixite.struct import get_structure
@@ -38,10 +38,10 @@ def log(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> py
     return caplog
 
 
-@pytest.mark.parametrize("name", KEYWORDS)
+@pytest.mark.parametrize("name", [name for name in KEYWORDS if name != "atom_conf"])
 def test_every_parameter_at_creation_and_later(name: str) -> None:
     """None and False: not written; True or a value: written"""
-    flag = isinstance(FdmnesXasInput.model_fields[name].default, bool) or name in ["energpho", "quadrupole", "tddft", "relativism", "spinorbit", "hedin", "spgr_atom", "polarize", "density", "density_all", "scf", "scf_exc", "dec"]
+    flag = isinstance(FdmnesXasInput.model_fields[name].default, bool) or name in ["energpho", "quadrupole", "tddft", "relativism", "spinorbit", "hedin", "spgr_atom", "polarize", "charge_free", "density", "density_all", "scf", "scf_exc", "dec"]
     value = True if flag else 5
     main = {"scf": True} if name in ("nself", "pself", "scf_exc") else {}
     assert cards(zno(**{**main, name: value}))[KEYWORDS[name]] == ([] if flag else [["5"]])
@@ -119,7 +119,7 @@ def test_structure_text_does_not_change_scf() -> None:
         ("scf", 1, "scf: must be True, False or None"),
         ("erange", "from -10 to 60", "erange: needs a number"),
         ("edge", "X", "not an edge"),
-        ("absorber", 9, "no atom 9, the atoms are 0: Zn, 1: O"),
+        ("absorber", 9, "no atom with iunique=9, there are 0: Zn, 1: O"),
         ("abs", 0, "unknown parameter"),
         ("frame", 1, "cannot be changed"),
     ],
@@ -184,7 +184,7 @@ def test_absorber_element_and_index(capsys: pytest.CaptureFixture[str]) -> None:
     assert new["Absorber"] == [["1"]] and "Z_absorber" not in new
     assert str(f.absorber) == "Zn"
     pos = " ".join(f"{float(x):.4f}" for x in new["Crystal"][1][1:4])  #: as written in the input
-    assert capsys.readouterr().out == f"absorber: atom 0, Zn (Zn0) at {pos} (fractional)\n"
+    assert capsys.readouterr().out == f"absorber: iunique=0, istruct=0: Zn (Zn0) at {pos} (fractional)\n"
     f.absorber = 1  # type: ignore[assignment]
     assert cards(f)["Absorber"] == [["2"]] and f.absorber.symbol == "O"
     f.absorber = "Zn"  # type: ignore[assignment]
@@ -194,27 +194,74 @@ def test_absorber_element_and_index(capsys: pytest.CaptureFixture[str]) -> None:
     assert f.absorber.symbol == "Zn"
 
 
-@pytest.mark.parametrize("path,element", [(FE3O4, "Fe"), (MAGNETITE, "Fe")])
-def test_absorber_every_line(path: Path, element: str, tmp_path: Path) -> None:
-    """The index is the line of the `Crystal` list, also for the elements sharing a site"""
-    f = FdmnesXasInput(path, absorber=element, struct_type="crystal", outdir=tmp_path)
+@pytest.mark.parametrize("path", [FE3O4, MAGNETITE])
+def test_absorber_every_atom(path: Path, tmp_path: Path) -> None:
+    """All the atoms of `show_unique_sites()`, by `iunique` or `istruct`, with their `isite`"""
+    f = FdmnesXasInput(path, absorber="Fe", struct_type="crystal", outdir=tmp_path)
     atoms = cards(f)["Crystal"][1:]
-    for i, row in enumerate(atoms):
-        f.absorber = i  # type: ignore[assignment]
-        f.fileout_prefix = f"job{i}"
-        assert f.absorber.Z == int(row[0])
-        new = cards(f)
-        assert new["Absorber"] == [[str(i + 1)]]
-        assert new["Crystal"][1:] == atoms
-        g = FdmnesXasInput.from_yaml(f.write_input() / f"job{i}_params.yaml")
-        assert parse_cards(g.get_input()) == parse_cards(f.get_input())
+    lines: list[list[str]] = []
+    for iunique, site, istruct, _, nsites, _ in list(f.xs.unique_sites):
+        for isite in range(len({sp.Z for sp in site.species})):
+            written = []
+            #: the first and the last of the equivalent atoms are the same line
+            for atom in (Atom(iunique=iunique, isite=isite), Atom(istruct=istruct, isite=isite),
+                         Atom(istruct=istruct + nsites - 1, isite=isite)):  # fmt: skip
+                f.absorber = atom  # type: ignore[assignment]
+                new = cards(f)
+                assert new["Crystal"][1:] == atoms
+                written.append(new["Absorber"][0])
+                assert f.absorber.Z == int(atoms[int(written[-1][0]) - 1][0])
+                f.fileout_prefix = f"job{iunique}{isite}"
+                g = FdmnesXasInput.from_yaml(f.write_input() / f"job{iunique}{isite}_params.yaml")
+                assert parse_cards(g.get_input()) == parse_cards(f.get_input())
+            assert written[0] == written[1] == written[2]
+            lines.append(written[0])
+    assert lines == [[str(i + 1)] for i in range(len(atoms))]
+
+
+def test_absorber_mixed_site() -> None:
+    f = FdmnesXasInput(MAGNETITE, absorber="Fe", struct_type="crystal")
+    f.absorber = 0  # type: ignore[assignment]
+    assert f.absorber.symbol == "Fe"  #: 0.823 Fe, 0.177 Ti: the largest occupancy first
+    f.absorber = Atom(iunique=0, isite=1)  # type: ignore[assignment]
+    assert f.absorber.symbol == "Ti"
+    with pytest.raises(ValueError, match="no isite=2 on the site iunique=0, there are 0: Fe, 1: Ti"):
+        f.absorber = Atom(iunique=0, isite=2)  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="no isite=1 .* there are 0: Fe"):
+        FdmnesXasInput(FE3O4, absorber="Fe").absorber = Atom(iunique=0, isite=1)  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    "options,match",
+    [
+        ({}, "give `iunique` or `istruct`"),
+        ({"iunique": 0, "istruct": 0}, "not both"),
+        ({"iunique": -1}, "needs an index, from 0"),
+        ({"istruct": 1.5}, "needs an index, from 0"),
+        ({"iunique": 0, "isite": -1}, "needs an index, from 0"),
+    ],
+)
+def test_atom_mistakes(options: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        Atom(**options)
+
+
+def test_show_unique_sites(capsys: pytest.CaptureFixture[str]) -> None:
+    FdmnesXasInput(MAGNETITE, absorber="Fe").show_unique_sites()
+    rows = [[col.strip() for col in line.split("\t")] for line in capsys.readouterr().out.splitlines()[1:]]
+    assert rows[0][:4] == ["iunique", "istruct", "isite", "label"]
+    assert [row[:3] for row in rows[1:]] == [["0 (abs)", "0-15", "0: Fe, 1: Ti"], ["1", "16-23", "0: Fe"], ["2", "24-55", "0: O"]]
+    FdmnesXasInput(FE3O4, absorber="Fe").show_unique_sites()
+    assert "0-15" in (row := capsys.readouterr().out.splitlines()[2]) and row.split("\t")[5].strip() == "1.0"
 
 
 def test_absorber_supercell_p1() -> None:
     sc = get_structure(ZNO, "Zn").modify("supercell", lambda s: s.make_supercell([2, 1, 1]))
     f = FdmnesXasInput(sc, absorber="Zn", struct_type="crystal")
-    f.absorber = 3  # type: ignore[assignment]
+    f.absorber = Atom(istruct=3)  # type: ignore[assignment]
     assert cards(f)["Absorber"] == [["4"]] and f.xs.absorber_idx == 3
+    f.absorber = 1  # type: ignore[assignment]  #: iunique
+    assert f.absorber.symbol == "O" and cards(f)["Absorber"] == [["5"]]
     assert sc.absorber_idx == 0  #: the structure of the user is not changed
 
 
@@ -338,6 +385,8 @@ def test_extra_refuses_the_parameters(name: str, card: str) -> None:
         ("Crystal\n 1 1 1 90 90 90", "struct_type"),
         ("Lmax\n 2\nEnd", "at the end"),
         ("Ecrantage\n 0.5", "use `screening`"),
+        ("Dilatorb\n 1 1 0.3", "use `atom_conf`"),
+        ("Atom\n 26 0", "use `atom_conf`"),
         ("Fin", "at the end"),
         ("Jump", "skip"),
         ("0.5\nLmax", "a card before its values"),
@@ -471,4 +520,222 @@ def test_models_in_yaml(tmp_path: Path) -> None:
     assert settings["screening"] == {"orbital": "4p", "charge": 0.5}
     g = FdmnesXasInput.from_yaml(yamlpath)
     assert g.polarize == pols and g.screening == f.screening
+    assert parse_cards(g.get_input()) == parse_cards(f.get_input())
+
+
+ZN = AtomConf(atoms="Zn", orbitals={"4s": 1.5})
+OX = AtomConf(atoms="O", orbitals={"2s": 2, "2p": 4.5}, dilate={"2p": 0.3})
+
+
+def conf_warnings(log: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in log.records if r.getMessage().startswith("atom_conf")]
+
+
+def test_atom_conf(log: pytest.LogCaptureFixture) -> None:
+    f = zno(atom_conf=[ZN, OX])
+    new = cards(f)
+    assert new["Atom_conf"] == ["1 1 1 4 0 1.5".split(), "1 2 2 2 0 2 2 1 4.5".split()]
+    assert new["Dilatorb"] == [["2", "2", "0.3"]]
+    assert not log.records and "Chfree" not in new
+    #: absorber O: its excited atom too
+    f.absorber = "O"  # type: ignore[assignment]
+    assert cards(f)["Dilatorb"] == [["2", "2", "0.3"], ["0", "2", "0.3"]]
+    f.atom_conf = None
+    assert not {"Atom_conf", "Dilatorb"} & set(cards(f))
+
+
+def test_atom_conf_charge(log: pytest.LogCaptureFixture) -> None:
+    f = zno(atom_conf=AtomConf(atoms="O", orbitals={"2p": 5}))
+    f.get_input()
+    assert conf_warnings(log)[0].startswith("atom_conf: the charge is -2, not neutral")  #: 2 O in the cell
+    log.clear()
+    f.charge_free = True
+    assert "Chfree" in cards(f) and not log.records
+
+
+def test_atom_conf_molecule_same_as_crystal() -> None:
+    """All the atoms of the cluster have the configuration of their site in the crystal"""
+    f = zno(atom_conf=[AtomConf(atoms=0, orbitals={"4s": 1.5}), AtomConf(atoms=1, orbitals={"2p": 4.5})], charge_free=True)
+    assert [row[:2] for row in cards(f)["Atom_conf"]] == [["1", "1"], ["1", "2"]]
+    f.struct_type, f.radius = "molecule", 5
+    new = cards(f)
+    rows, atoms = new["Atom_conf"], new["Molecule"][1:]
+    done: list[int] = []
+    for row in rows:
+        n = int(row[0])
+        z = "30" if row[n + 2] == "4" else "8"
+        found = [int(x) for x in row[1 : n + 1]]
+        assert all(atoms[i - 1][0] == z for i in found)
+        done += found
+    assert sorted(done) == list(range(1, len(atoms) + 1))
+    #: 300 characters are read by FDMNES
+    assert all(len(line) < 300 for line in f.get_input().splitlines())
+
+
+def test_atom_conf_index(log: pytest.LogCaptureFixture) -> None:
+    #: a single atom of a supercell, whatever the order: istruct, then iunique, then element
+    sc = get_structure(ZNO, "Zn").modify("supercell", lambda s: s.make_supercell([2, 1, 1]))
+    one = AtomConf(atoms=Atom(istruct=3), orbitals={"3d": 9, "4p": 1})
+    site = AtomConf(atoms=0, orbitals={"4s": 2})
+    f = FdmnesXasInput(sc, absorber="Zn", struct_type="crystal", charge_free=True)
+    for confs in ([one, site], [site, one], [one, ZN], [ZN, one]):
+        f.atom_conf = confs
+        found = {tuple(row[1 : int(row[0]) + 1]) for row in cards(f)["Atom_conf"]}
+        assert found == {("4",), ("1", "2", "3")}
+    f.atom_conf = [ZN, site]  #: ZN has no atoms left
+    assert [row[:5] for row in cards(f)["Atom_conf"]] == [["4", "1", "2", "3", "4"]]
+    with pytest.raises(ValueError, match="two configurations"):
+        f.atom_conf = [site, one, site]
+        f.get_input()
+    #: absorber by site: only one of the atoms, which are now different
+    f.atom_conf = [one, site]
+    assert not conf_warnings(log)
+    f.absorber = 0  # type: ignore[assignment]
+    f.get_input()
+    assert "different configurations, only the one with istruct=0" in conf_warnings(log)[0]
+    log.clear()
+    f.absorber = Atom(istruct=3)  # type: ignore[assignment]
+    f.get_input()
+    assert not conf_warnings(log)
+
+
+def test_atom_conf_index_molecule() -> None:
+    #: the file of a molecule
+    f = FdmnesXasInput(VO6, absorber="V", atom_conf=AtomConf(atoms=(2, Atom(istruct=1)), orbitals={"2p": 4}))
+    rows = cards(f)["Atom_conf"]
+    assert rows[0][0] == "2" and "1" not in rows[0][1:3]
+    f.absorber = 1  # type: ignore[assignment]  #: it is written first
+    assert "1" in cards(f)["Atom_conf"][0][1:3]
+    #: cluster of a crystal: also a single atom of the cell, with its periodic images
+    f = zno(struct_type="molecule", radius=5, charge_free=True)
+    rows = []
+    for atoms in (Atom(istruct=0), Atom(istruct=1), 0, "Zn"):
+        f.atom_conf = AtomConf(atoms=atoms, orbitals={"4s": 1})
+        found: set[str] = set()
+        for row in cards(f)["Atom_conf"]:
+            found |= set(row[1 : int(row[0]) + 1])
+        rows.append(found)
+    assert rows[0] and rows[1] and not rows[0] & rows[1]
+    assert rows[0] | rows[1] == rows[2] == rows[3]
+
+
+def test_atom_conf_one_of_equivalent_atoms() -> None:
+    f = FdmnesXasInput(FE3O4, absorber="Fe", struct_type="crystal")
+    f.atom_conf = AtomConf(atoms=Atom(istruct=17), orbitals={"3d": 6})
+    with pytest.raises(ValueError, match="makes the 8 atoms of the site iunique=1 the same"):
+        f.get_input()
+
+
+def test_atom_conf_mixed_site() -> None:
+    f = FdmnesXasInput(MAGNETITE, absorber="Fe", struct_type="crystal")
+    f.atom_conf = [
+        AtomConf(atoms=0, orbitals={"3d": 6}),
+        AtomConf(atoms=Atom(iunique=0, isite=1), orbitals={"3d": 2}),
+    ]
+    new = cards(f)
+    atoms = new["Crystal"][1:]
+    assert [atoms[int(row[1]) - 1][0] for row in new["Atom_conf"]] == ["26", "22"]
+
+
+def test_atom_conf_oxidation_states(log: pytest.LogCaptureFixture) -> None:
+    """Oh Fe of Fe3O4 as Fe3+ or Fe2+: a single atom in the input"""
+    f = FdmnesXasInput(FE3O4, absorber="Fe")
+    f.absorber = 0  # type: ignore[assignment]
+    for orbitals in ({"3d": 5, "4s": 2, "4p": 1}, {"3d": 6, "4s": 2}):
+        f.atom_conf = AtomConf(atoms=0, orbitals=orbitals)
+        new = cards(f)
+        assert new["Absorber"] == [["1"]] and new["Atom_conf"][0][:2] == ["1", "1"]
+        assert len(new["Atom_conf"]) == 1
+    assert not conf_warnings(log)
+
+
+def test_atom_conf_dilate_absorbers() -> None:
+    conf = AtomConf(atoms=1, orbitals={"3d": 6}, dilate={"3d": 0.1})
+    f = FdmnesXasInput(FE3O4, absorber="Fe", struct_type="crystal", atom_conf=conf)
+    with pytest.raises(ValueError, match="must have the same orbitals dilated"):
+        f.get_input()
+    f.absorber = 1  # type: ignore[assignment]
+    assert cards(f)["Dilatorb"] == [["1", "1", "0.1"], ["0", "1", "0.1"]]
+    f.absorber = 0  # type: ignore[assignment]
+    assert cards(f)["Dilatorb"] == [["1", "1", "0.1"]]
+
+
+@pytest.mark.parametrize(
+    "confs,error,match",
+    [
+        ([AtomConf(atoms="Fe", orbitals={"3d": 5})], ValueError, "Fe is not in the structure"),
+        ([AtomConf(atoms=2, orbitals={"4s": 2})], ValueError, "no atom with iunique=2, there are 0: Zn, 1: O"),
+        ([AtomConf(atoms=(0, 1), orbitals={"4s": 2})], ValueError, "not of the same element"),
+        ([ZN, ZN], ValueError, "two configurations"),
+    ],
+)
+def test_atom_conf_wrong_atoms(confs: list[AtomConf], error: type[Exception], match: str) -> None:
+    f = zno(atom_conf=confs)
+    with pytest.raises(error, match=match):
+        f.get_input()
+
+
+def test_atom_conf_not_possible_with_cif() -> None:
+    with pytest.raises(NotImplementedError, match="use 'crystal'"):
+        zno(struct_type="cif", atom_conf=ZN).get_input()
+
+
+@pytest.mark.parametrize(
+    "options,match",
+    [
+        ({"atoms": "Xx", "orbitals": {"3d": 5}}, "atoms: 'Xx' is not an element"),
+        ({"atoms": -1, "orbitals": {"3d": 5}}, "from 0"),
+        ({"atoms": True, "orbitals": {"3d": 5}}, "needs an element"),
+        ({"atoms": "Fe", "orbitals": {}}, "needs the orbitals"),
+        ({"atoms": "Fe", "orbitals": {"2d": 5}}, "'2d' is not an orbital"),
+        ({"atoms": "Fe", "orbitals": {"3d": 11}}, "3d has from 0 to 10 electrons"),
+        ({"atoms": "Fe", "orbitals": {"3d": 5}, "dilate": {"4s": 0.1}}, "give also the electrons of 4s"),
+        ({"atoms": "Fe", "orbitals": {"3d": 5}, "dilate": {"3d": -1}}, "contracted"),
+    ],
+)
+def test_atom_conf_mistakes(options: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        AtomConf(**options)
+    with pytest.raises(ValueError, match="needs one or more AtomConf"):
+        zno(atom_conf={"3d": 5}.keys())
+
+
+def test_atom_conf_in_yaml(tmp_path: Path) -> None:
+    confs = [AtomConf(atoms=(0,), orbitals={"4s": 1.5}), OX]
+    f = zno(atom_conf=confs, charge_free=True, outdir=tmp_path)
+    yamlpath = f.write_input() / "job_params.yaml"
+    assert yaml.safe_load(yamlpath.read_text())["atom_conf"][0] == {"atoms": 0, "orbitals": {"4s": 1.5}}
+    g = FdmnesXasInput.from_yaml(yamlpath)
+    assert g.atom_conf == confs and g.charge_free is True
+    assert parse_cards(g.get_input()) == parse_cards(f.get_input())
+
+
+@pytest.mark.parametrize(
+    "atoms,orbitals,inner",
+    [
+        ("Zn", {"3d": 10, "4s": 2}, None),
+        ("Zn", {"4s": 1, "4p": 1}, None),  #: 4p is empty by default
+        ("O", {"2s": 2, "2p": 4}, None),
+        ("Zn", {"3p": 6, "4s": 2}, "3p of Zn"),
+        (1, {"1s": 2}, "1s of O"),
+    ],
+)
+def test_atom_conf_inner_orbitals(
+    atoms: str | int, orbitals: dict[str, float], inner: str | None, log: pytest.LogCaptureFixture
+) -> None:
+    f = zno(atom_conf=AtomConf(atoms=atoms, orbitals=orbitals))
+    assert "Atom_conf" in cards(f)
+    found = [text for text in conf_warnings(log) if "inner orbitals" in text]
+    assert len(found) == (inner is not None) and all(inner in text for text in found if inner)
+
+
+def test_atom_in_yaml(tmp_path: Path) -> None:
+    sc = get_structure(ZNO, "Zn").modify("supercell", lambda s: s.make_supercell([2, 1, 1]))
+    confs = [AtomConf(atoms=(Atom(istruct=3), Atom(istruct=1)), orbitals={"4s": 1}), AtomConf(atoms=1, orbitals={"2p": 5})]
+    f = FdmnesXasInput(sc, absorber="Zn", struct_type="crystal", atom_conf=confs, charge_free=True, outdir=tmp_path)
+    f.absorber = Atom(istruct=1)  # type: ignore[assignment]
+    yamlpath = f.write_input() / "job_params.yaml"
+    assert yaml.safe_load(yamlpath.read_text())["atom_conf"][0]["atoms"] == [{"istruct": 3}, {"istruct": 1}]
+    g = FdmnesXasInput.from_yaml(yamlpath)
+    assert g.atom_conf == confs and g.xs.absorber_idx == 1
     assert parse_cards(g.get_input()) == parse_cards(f.get_input())

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from collections.abc import Callable
 from typing import Union, List, Literal
 from random import Random
+from pydantic import BaseModel
 from pymatgen.core import Molecule, Structure, Element, Site
 from pymatgen.transformations.transformation_abc import AbstractTransformation
 from larixite.utils import fcompact, get_logger, pprint
@@ -30,6 +31,47 @@ def site_has_element(site: Site, symbol: str) -> bool:
     e.g. 'C' does not match a 'Co' site.
     """
     return symbol in [sp.symbol for sp in site.species]
+
+
+class SiteElement(BaseModel):
+    """An element on a site, whatever its oxidation states"""
+
+    z: int  #: atomic number
+    symbol: str
+    species: list[str]  #: e.g. `["Fe2+", "Fe3+"]`
+    occupancies: list[float]  #: of each species
+
+    @property
+    def occupancy(self) -> float:
+        """Total occupancy of the element"""
+        return float(sum(self.occupancies))
+
+    @property
+    def name(self) -> str:
+        """The species, or the element if it has several oxidation states"""
+        return self.species[0] if len(self.species) == 1 else self.symbol
+
+
+def site_elements(site: Site) -> list[SiteElement]:
+    """Elements on a site, the one with the largest occupancy first: `isite` is the index in this list"""
+    found: dict[int, SiteElement] = {}
+    for sp in sorted(site.species):
+        elem = found.setdefault(sp.Z, SiteElement(z=sp.Z, symbol=sp.symbol, species=[], occupancies=[]))
+        elem.species.append(str(sp))
+        elem.occupancies.append(float(site.species[sp]))
+    return sorted(found.values(), key=lambda elem: -round(elem.occupancy, 6))
+
+
+def _index_ranges(indexes: list[int], maxlen: int = 40) -> str:
+    """Sorted indexes in short form, e.g. `0-15,18`"""
+    parts: list[list[int]] = []
+    for i in indexes:
+        if parts and i == parts[-1][1] + 1:
+            parts[-1][1] = i
+        else:
+            parts.append([i, i])
+    text = ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
+    return text if len(text) <= maxlen else text[:maxlen].rsplit(",", 1)[0] + ",..."
 
 
 def site_label(site: Site) -> str:
@@ -566,10 +608,16 @@ class XasStructure:
         )
 
     def show_unique_sites(self):
-        """Show a tabular print for self.unique_sites"""
+        """Show a tabular print for self.unique_sites
+
+        - `iunique`: index of the inequivalent site
+        - `istruct`: indexes in `self.struct` of all its equivalent atoms
+        - `isite`: index of the elements sharing the site (usually only 0)
+        """
         header = [
             "iunique",
             "istruct",
+            "isite",
             "label",
             "frac_coords",
             "occu",
@@ -581,17 +629,25 @@ class XasStructure:
         infos = []
         #: inequivalent site containing the absorber atom (any of its equivalent atoms)
         abs_unique = self.absorber_unique_idx
+        equivalent: dict[int, list[int]] = {}
+        for i, site in enumerate(self.struct):
+            equivalent.setdefault(self.unique_map.get(site_label(site), 0) - 1, []).append(i)
         for idx, site, istruct, occupancy, len_sites, wyckoff in self.unique_sites:
             try:
                 frac_coords = site.frac_coords
             except AttributeError:
                 frac_coords = [None, None, None]
+            elements = site_elements(site)
+            found = [elem.occupancy for elem in elements if elem.symbol == self.absorber.symbol]
+            occupancy = round(found[0] if found else sum(elem.occupancy for elem in elements), 6)
+            istruct = _index_ranges(equivalent.get(idx, [istruct]))
             if idx == abs_unique:
                 idx = f"{idx} (abs)"
             infos.append(
                 [
                     idx,
                     istruct,
+                    ", ".join(f"{i}: {elem.symbol}" for i, elem in enumerate(elements)),
                     site.label,
                     frac_coords,
                     occupancy,

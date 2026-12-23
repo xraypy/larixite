@@ -19,7 +19,7 @@ import numpy as np
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from larixite.fdmnes.cards import SPACER, DeprecationError
-from larixite.fdmnes.models import Polarization, Screening, to_number
+from larixite.fdmnes.models import AtomConf, Polarization, Screening, to_number
 from larixite.utils import get_logger
 
 logger = get_logger("larixite.fdmnes")
@@ -51,6 +51,8 @@ KEYWORDS: dict[str, str] = {
     "spgr_atom": "SpGr_atom",
     "vmax": "Vmax",
     "screening": "Screening",
+    "atom_conf": "Atom_conf",
+    "charge_free": "Chfree",
     "scf": "SCF",
     "scf_exc": "SCF_exc",
     "rself": "R_self",
@@ -86,6 +88,8 @@ FIXED_CARDS: dict[str, str] = {
     "Conv_out": "use `convolution`",
     "End": "it is always written, at the end",
     "Jump": "it would skip the cards below",
+    "Atom": "use `atom_conf`",
+    "Dilatorb": "use `atom_conf`, with `dilate`",
 } | dict.fromkeys(
     ("Spgroup", "Occupancy", "Crystal", "Crystal_t", "Cif_file", "Pdb_file", "Molecule", "Film", "Film_Cif_file",
      "Film_Pdb_file", "Flapw"),
@@ -106,6 +110,9 @@ ALIASES: dict[str, str] = {
     "Hedin": "hedin_lun hedinlund",
     "Vmax": "v_intmax v_max",
     "Screening": "ecrantage",
+    "Chfree": "charge_fr chargefre ch_free chlib chlibre free_ch free_char freech",
+    "Atom": "atome atomes atomi atomo atoms",
+    "Dilatorb": "dilat dilat_or dilatati",
     "SCF": "self_cons selfcons",
     "SCF_exc": "scfexc self_exc selfexc",
     "R_self": "r_scf r_selfcon rscf rself rselfcons",
@@ -269,6 +276,23 @@ def _screening(value: Any) -> Any:
     return Screening(**value) if isinstance(value, dict) else Screening(charge=value).charge
 
 
+def _atom_conf(value: Any) -> Any:
+    """One or more atom configurations (also as dictionaries, from the YAML)"""
+    if value is None or value is False:
+        return value
+    items = [value] if isinstance(value, (AtomConf, dict)) else value
+    if not isinstance(items, (list, tuple)) or not items:
+        raise ValueError(f"needs one or more AtomConf(...) (got {value!r})")
+    out: list[AtomConf] = []
+    for item in items:
+        if isinstance(item, dict):
+            item = AtomConf(**item)
+        if not isinstance(item, AtomConf):
+            raise ValueError(f"needs one or more AtomConf(...) (got {item!r})")
+        out.append(item)
+    return out
+
+
 Flag = Annotated[bool | None, BeforeValidator(_flag)]
 Value = Annotated[int | float | bool | None, BeforeValidator(_value)]
 Values = Annotated[int | float | str | bool | None, BeforeValidator(_values)]
@@ -276,6 +300,7 @@ Positive = Annotated[int | float, BeforeValidator(_positive)]
 Numbers = Annotated[str, BeforeValidator(_numbers)]
 Extra = Annotated[str | None, BeforeValidator(_extra)]
 Polarize = Annotated[bool | list[Polarization] | None, BeforeValidator(_polarize)]
+AtomConfs = Annotated[list[AtomConf] | bool | None, BeforeValidator(_atom_conf)]
 ScreeningValue = Annotated[Screening | int | float | bool | None, BeforeValidator(_screening)]
 
 
@@ -306,6 +331,8 @@ class FdmnesParams(BaseModel):
     screening: ScreeningValue = Field(
         None, description="charge screening the core hole: a number, or Screening(orbital, charge)"
     )
+    atom_conf: AtomConfs = Field(None, description="electron configuration of some atoms: a list of AtomConf")
+    charge_free: Flag = Field(None, description="accept a cell or molecule that is not neutral")
     #: output
     density: Flag = Field(None, description="density of states of the absorber")
     density_all: Flag = Field(None, description="density of states of all the atoms")
@@ -357,7 +384,7 @@ def convert_old_params(settings: dict[str, Any]) -> dict[str, Any]:
     params: dict[str, bool] = new.pop("params")
     off = False if new.get("optimize") else None
     for name, keyword in KEYWORDS.items():
-        if name == "screening":  #: it was never written
+        if name in ("screening", "atom_conf"):  #: they were never written
             continue
         on = params.get(keyword) is True
         default = FdmnesParams.model_fields[name].default

@@ -22,14 +22,16 @@ import os
 import shutil
 import subprocess
 from pymatgen.core import __version__ as pymatgen_version, Element, Molecule, Structure
-from pymatgen.core.periodic_table import DummySpecies, Species
 from pymatgen.core.sites import Site
 from pymatgen.io.cif import CifWriter
 from larixite.struct import get_structure, get_structure_from_text, get_structure_from_pmg
-from larixite.struct.xas import ABSORBER_TAG, XasStructure, site_label
+from larixite.struct.xas import ABSORBER_TAG, SiteElement, XasStructure, site_elements, site_label
 from larixite.struct.xas_cif import XasStructureCif
 from larixite.fdmnes.cards import Card, DeprecationError, Section, read_cards, render_input
 from larixite.fdmnes.models import (
+    Atom,
+    AtomConf,
+    core_orbitals,
     CardModel,
     Polarization,
     Screening,
@@ -131,13 +133,23 @@ class CrystalAtom(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    group: int  #: index of the site in the list of sites used
-    istruct: int  #: index of the site in `XasStructure.struct`
+    iunique: int  #: index of the inequivalent site
+    istruct: int  #: index of the site in `XasStructure.struct` (the first one, if it represents all the equivalent)
     site: Site
-    species: Element | Species | DummySpecies  #: the element, if it has several oxidation states on the site
+    z: int  #: atomic number
     occupancy: float  #: total of the element on the site
+    number: int  #: equivalent atoms represented
     label: str  #: species with their occupancies, e.g. `Fe2+:0.5 Fe3+:0.5`
     wyckoff: str
+
+
+class WrittenAtom(BaseModel):
+    """An atom of the list written in the input (`Crystal` or `Molecule`)"""
+
+    iunique: int  #: index of the inequivalent site
+    istruct: int  #: index in `XasStructure.struct`
+    z: int  #: atomic number
+    weight: float  #: number of equivalent atoms in the cell, times the occupancy
 
 
 class FdmnesXasInput(FdmnesParams):
@@ -153,8 +165,8 @@ class FdmnesXasInput(FdmnesParams):
         path to the structural file, or directly the XasStructure object
     absorber : str or Element
         absorbing element (not its atomic number); to change it later, or to
-        calculate a single atom: `f.absorber = "O"` (element) or `f.absorber = 0` (index of
-        the atom in the list written in the input, from 0)
+        calculate a single atom: `f.absorber = "O"` (element), `f.absorber = 1` (site `iunique` of
+        `show_unique_sites()`) or `f.absorber = Atom(istruct=16)`
     **params
         all the other attributes
     """
@@ -177,6 +189,7 @@ class FdmnesXasInput(FdmnesParams):
     _xs: XasStructure = PrivateAttr()
     _jobs: list[Path] = PrivateAttr(default_factory=list)
     _modified_cache: bool | None = PrivateAttr(default=None)
+    _abs_iunique: bool = PrivateAttr(default=False)  #: absorber chosen by inequivalent site
     _auto_edge: bool = PrivateAttr(default=True)  #: edge chosen from the absorber
 
     def __init__(
@@ -252,34 +265,55 @@ class FdmnesXasInput(FdmnesParams):
         """Removed in 2026.2.0"""
         raise DeprecationError(REMOVED_PARAMS)
 
-    def _set_absorber(self, value: str | int | Element) -> None:
-        """Change the absorber: an element or a single atom
+    def _find_atom(self, value: Any, name: str) -> tuple[int, SiteElement]:
+        """Index in `xs.struct` (the first of the equivalent atoms) and element of an atom
+
+        `value`: `Atom(...)`, or only a number: the inequivalent site (`iunique`)
+        """
+        atom = value if isinstance(value, Atom) else Atom(iunique=value)
+        if atom.iunique is not None:
+            sites = {idx: (istruct, site) for idx, site, istruct, *_ in self._xs.unique_sites}
+            index, which = atom.iunique, "iunique"
+        else:
+            sites = dict(enumerate(enumerate(self._xs.struct)))
+            index, which = int(atom.istruct or 0), "istruct"
+        if index not in sites:
+            listed = ", ".join(f"{i}: {site.species_string}" for i, (_, site) in list(sites.items())[:20])
+            more = ", ..." if len(sites) > 20 else ""
+            raise ValueError(f"{name}: no atom with {which}={index}, there are {listed}{more}")
+        istruct, site = sites[index]
+        elements = site_elements(site)
+        if atom.isite >= len(elements):
+            listed = ", ".join(f"{i}: {elem.symbol}" for i, elem in enumerate(elements))
+            raise ValueError(f"{name}: no isite={atom.isite} on the site {which}={index}, there are {listed}")
+        return istruct, elements[atom.isite]
+
+    def _set_absorber(self, value: str | int | Element | Atom) -> None:
+        """Change the absorber: an element or a single site
 
         - `f.absorber = "Fe"`: all the atoms of the element (`Z_absorber`)
-        - `f.absorber = 0`: only the atom with this index, from 0, in the list of atoms
-          (`Absorber`); its element and position are printed. For a crystal it is the
-          list written in the input (`Crystal`), for a molecule the one of the structural file.
+        - `f.absorber = 1`: only the inequivalent site `iunique` of `show_unique_sites()`
+          (`Absorber`); its element and position are printed. Same as `Atom(iunique=1)`
+        - `f.absorber = Atom(istruct=16)`: only this atom of the pymatgen structure
+        - `f.absorber = Atom(iunique=0, isite=1)`: the second element sharing the site
 
         `f.absorber` always gives the element. A molecule is always calculated for a single
         atom: with an element, the first one. The structure given at the creation is not changed.
         """
-        if isinstance(value, bool) or not isinstance(value, (str, Element)) and not hasattr(value, "__index__"):
-            raise ValueError(f"absorber: needs an element or the index of an atom (got {value!r})")
         idx: int | None = None
-        species: str | None = None
+        name = ""
         if isinstance(value, (str, Element)):
             elem = _to_element(value)
             if elem.symbol not in {el.symbol for el in self._xs.struct.composition.elements}:
                 raise ValueError(f"absorber: {elem.symbol} is not in the structure ({self._xs.formula})")
+        elif isinstance(value, Atom) or hasattr(value, "__index__") and not isinstance(value, bool):
+            try:
+                idx, found = self._find_atom(value, "absorber")
+            except ValueError as err:
+                raise ValueError(str(err) if str(err).startswith("absorber") else f"absorber: {err}") from None
+            elem, name = Element(found.symbol), found.name
         else:
-            atoms = self._list_atoms()
-            iatom = value.__index__()
-            if not 0 <= iatom < len(atoms):
-                listed = ", ".join(f"{i}: {sp.symbol}" for i, (_, sp) in enumerate(atoms[:20]))
-                more = ", ..." if len(atoms) > 20 else ""
-                raise ValueError(f"absorber: no atom {iatom}, the atoms are {listed}{more}")
-            idx, sp = atoms[iatom]
-            elem, species = Element(sp.symbol), str(sp)
+            raise ValueError(f"absorber: needs an element, `iunique` or Atom(...) (got {value!r})")
         if elem != self._xs.absorber or (idx is not None and idx != self._xs.absorber_idx):
             #: the structure may be used by other inputs
             xs = deepcopy(self._xs)
@@ -289,46 +323,35 @@ class FdmnesXasInput(FdmnesParams):
             self._xs = xs
         super().__setattr__("absorber", elem)
         super().__setattr__("absorber_site_only", idx is not None)
+        self._abs_iunique = idx is not None and not (isinstance(value, Atom) and value.istruct is not None)
         if self._auto_edge:
             super().__setattr__("edge", default_edge(elem.Z))
         if idx is not None:
-            print(f"absorber: atom {iatom}, {self._describe_site(idx, species)}")
+            print(f"absorber: iunique={self._xs.absorber_unique_idx}, istruct={idx}: {self._describe_site(idx, name)}")
 
-    def _describe_site(self, idx: int, species: str | None) -> str:
+    def _describe_site(self, idx: int, name: str) -> str:
         """Element, label and position of a site of the structure"""
         site = self._xs.struct[idx]
-        name = species or self.absorber.symbol
         label = f" ({site.label})" if site.label not in (None, name) else ""
         is_crystal = isinstance(self._xs, XasStructureCif)
         coords = [wrap_frac_coord(float(x)) for x in site.frac_coords] if is_crystal else site.coords
         unit = "fractional" if is_crystal else "A"
         return f"{name}{label} at {' '.join(f'{x:.4f}' for x in coords)} ({unit})"
 
-    def _list_atoms(self) -> list[tuple[int, Any]]:
-        """Atoms that can be chosen with an index: (index in `xs.struct`, species)"""
-        if isinstance(self._xs, XasStructureCif):
-            return [(atom.istruct, atom.species) for atom in self._crystal_atoms()]
-        return [(i, site.species.elements[0]) for i, site in enumerate(self._xs.struct)]
+    def show_unique_sites(self) -> None:
+        """Print the inequivalent sites, with the indexes for `absorber` and `AtomConf`"""
+        self._xs.show_unique_sites()
 
     def _absorber_line(self) -> int:
-        """Index of the absorber atom in the list of atoms (see `_set_absorber()`)"""
-        if not isinstance(self._xs, XasStructureCif):
-            return self._xs.absorber_idx
-        group = (
-            self._xs.absorber_idx
-            if self._xs.space_group_setting is None
-            else self._xs.absorber_unique_idx
-        )
-        lines = [
-            i
-            for i, atom in enumerate(self._crystal_atoms())
-            if atom.group == group and atom.species.Z == self._xs.absorber.Z
-        ]
-        if not lines:
-            errmsg = f"[{self._xs.label}] absorber site not found in the crystal atom list"
-            logger.error(errmsg)
-            raise ValueError(errmsg)
-        return lines[0]
+        """Position of the absorber atom in the `Crystal` list, from 0"""
+        p1 = self._xs.space_group_setting is None
+        index = self._xs.absorber_idx if p1 else self._xs.absorber_unique_idx
+        for i, atom in enumerate(self._crystal_atoms()):
+            if (atom.istruct if p1 else atom.iunique) == index and atom.z == self._xs.absorber.Z:
+                return i
+        errmsg = f"[{self._xs.label}] absorber site not found in the crystal atom list"
+        logger.error(errmsg)
+        raise ValueError(errmsg)
 
     def show_params(self) -> None:
         """Print all the parameters: attribute, value and description"""
@@ -475,11 +498,11 @@ class FdmnesXasInput(FdmnesParams):
                 f"{self.spacer}{lattice.a} {lattice.b} {lattice.c} {lattice.alpha} {lattice.beta} {lattice.gamma}"
             ]
             for atom in self._crystal_atoms():
-                site, elem = atom.site, atom.species
+                site = atom.site
                 #: fractional coordinates reduced to [0, 1) as FDMNES does (see `wrap_frac_coord`)
                 fa, fb, fc = (wrap_frac_coord(float(x)) for x in (site.a, site.b, site.c))
                 lines.append(
-                    f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {format_occupancy(atom.occupancy)} !{site.label:>4s} {atom.wyckoff:>4s} {atom.label:>4s}"
+                    f"{atom.z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {format_occupancy(atom.occupancy)} !{site.label:>4s} {atom.wyckoff:>4s} {atom.label:>4s}"
                 )
             #: absorber: all sites of the absorbing element, or only the absorber atom (numbered from 1)
             if self.absorber_site_only:
@@ -540,35 +563,31 @@ class FdmnesXasInput(FdmnesParams):
         The inequivalent sites, or all the sites if the cell is not in a setting of its
         space group. Partial occupancy is treated by FDMNES.
         """
+        unique = self._xs.unique_sites
         if self._xs.space_group_setting is None:
-            wyckoffs = {idx: wyckoff for idx, *_, wyckoff in self._xs.unique_sites}
-            sites = [
-                (i, i, site, wyckoffs[self._xs.unique_map[site_label(site)] - 1])
-                for i, site in enumerate(self._xs.struct)
-            ]
+            wyckoffs = {idx: wyckoff for idx, *_, wyckoff in unique}
+            groups = [self._xs.unique_map[site_label(site)] - 1 for site in self._xs.struct]
+            sites = [(idx, i, self._xs.struct[i], 1, wyckoffs[idx]) for i, idx in enumerate(groups)]
         else:
-            sites = [
-                (idx, istruct, site, wyckoff)
-                for idx, site, istruct, _, _, wyckoff in self._xs.unique_sites
-            ]
-        atoms: list[CrystalAtom] = []
-        for group, istruct, site, wyckoff in sites:
-            elements: dict[int, list[tuple[Any, float]]] = {}
-            for species, occ in site.species.items():
-                elements.setdefault(species.Z, []).append((species, occ))
-            for z, found in elements.items():
-                atoms.append(
-                    CrystalAtom(
-                        group=group,
-                        istruct=istruct,
-                        site=site,
-                        species=found[0][0] if len(found) == 1 else Element.from_Z(z),
-                        occupancy=sum(occ for _, occ in found),
-                        wyckoff=wyckoff,
-                        label=str(found[0][0]) if site.is_ordered else " ".join(sorted(f"{sp}:{occ:.4}" for sp, occ in found)),
-                    )
-                )
-        return atoms
+            sites = [(idx, istruct, site, number, wyckoff) for idx, site, istruct, _, number, wyckoff in unique]
+        return [
+            CrystalAtom(
+                iunique=iunique,
+                istruct=istruct,
+                site=site,
+                z=elem.z,
+                occupancy=elem.occupancy,
+                number=number,
+                wyckoff=wyckoff,
+                label=(
+                    elem.name
+                    if site.is_ordered
+                    else " ".join(f"{sp}:{occ:.4}" for sp, occ in sorted(zip(elem.species, elem.occupancies)))
+                ),
+            )
+            for iunique, istruct, site, number, wyckoff in sites
+            for elem in site_elements(site)
+        ]
 
     def _card(self, keyword: str, *values: object) -> Card:
         """Card with its values, one per line, indented by `self.spacer`"""
@@ -633,6 +652,159 @@ class FdmnesXasInput(FdmnesParams):
             lines.append(f"{self.spacer}{text} ! {pol!r}")
         return [Card(keyword=KEYWORDS["polarize"], lines=lines)]
 
+    def _written_atoms(self, structure: list[Card]) -> list[WrittenAtom]:
+        """Atoms in the order in which they are written in the structure cards"""
+        lines = structure[-1].lines[1:]  #: the first one is the cell
+        if structure[-1].keyword == "Crystal":
+            return [
+                WrittenAtom(iunique=atom.iunique, istruct=atom.istruct, z=atom.z, weight=atom.number * atom.occupancy)
+                for atom in self._crystal_atoms()
+            ]
+        #: cluster around the absorber: find each atom in the structure
+        struct = self._xs.struct
+        coords = np.array([[float(x) for x in line.split()[1:4]] for line in lines]) + self._xs.absorber_site.coords
+        atoms: list[WrittenAtom] = []
+        for line, pos in zip(lines, coords):
+            if isinstance(struct, Structure):
+                delta = struct.frac_coords - struct.lattice.get_fractional_coords(pos)
+                delta = struct.lattice.get_cartesian_coords(delta - np.round(delta))
+            else:
+                delta = struct.cart_coords - pos
+            istruct = int(np.argmin(np.linalg.norm(delta, axis=1)))
+            iunique = self._xs.unique_map[site_label(struct[istruct])] - 1
+            atoms.append(WrittenAtom(iunique=iunique, istruct=istruct, z=int(line.split()[0]), weight=1))
+        return atoms
+
+    def _choose_atoms(self, conf: AtomConf, atoms: list[WrittenAtom], crystal: bool) -> dict[int, int]:
+        """Atoms of a configuration: position in the input -> priority of the choice
+
+        0: by element, 1: by inequivalent site, 2: single atom
+        """
+        if isinstance(conf.atoms, str):
+            if conf.atoms not in {el.symbol for el in self._xs.struct.composition.elements}:
+                raise ValueError(f"atom_conf: {conf.atoms} is not in the structure ({self._xs.formula})")
+            return {i: 0 for i, atom in enumerate(atoms) if atom.z == Element(conf.atoms).Z}
+        chosen: dict[int, int] = {}
+        elements: set[int] = set()
+        for value in conf.atoms if isinstance(conf.atoms, tuple) else (conf.atoms,):
+            istruct, elem = self._find_atom(value, "atom_conf")
+            elements.add(elem.z)
+            iunique = self._xs.unique_map[site_label(self._xs.struct[istruct])] - 1
+            if isinstance(value, Atom) and value.istruct is not None:
+                number = self._xs.unique_sites[iunique][4]
+                if crystal and self._xs.space_group_setting is not None and number > 1:
+                    raise ValueError(
+                        f"atom_conf: the space group makes the {number} atoms of the site iunique={iunique} the same, "
+                        f"not possible for {value!r} only -> use iunique={iunique}, or a supercell"
+                    )
+                found = {i: 2 for i, atom in enumerate(atoms) if atom.istruct == istruct and atom.z == elem.z}
+            else:
+                found = {i: 1 for i, atom in enumerate(atoms) if atom.iunique == iunique and atom.z == elem.z}
+            chosen = {i: max(found.get(i, 0), chosen.get(i, 0)) for i in found | chosen}
+        if len(elements) > 1:
+            raise ValueError(f"atom_conf: the atoms are not of the same element: {conf!r}")
+        return chosen
+
+    def _atom_conf_cards(self, values: dict[str, Any], structure: list[Card]) -> list[Card]:
+        """Electron configurations: `n_atoms, atoms (from 1), n_orbitals, (n l electrons)...`
+
+        For the priority of the configurations see `_choose_atoms()`. `Dilatorb`
+        refers to the number of the configuration (line) and of its orbital.
+        """
+        confs: list[AtomConf] | bool | None = values["atom_conf"]
+        charge_free = self._cards(values, "charge_free")
+        if not isinstance(confs, list):
+            return charge_free
+        if structure[-1].keyword == "Cif_file":
+            raise NotImplementedError(
+                "`atom_conf` is not possible with struct_type 'cif' (atoms numbered by FDMNES) -> use 'crystal'"
+            )
+        atoms = self._written_atoms(structure)
+        chosen: dict[int, AtomConf] = {}  #: position in the input -> configuration
+        priority: dict[int, int] = {}
+        done: set[tuple[int, int]] = set()
+        for conf in confs:
+            for i, level in self._choose_atoms(conf, atoms, structure[-1].keyword == "Crystal").items():
+                if (i, level) in done:
+                    raise ValueError(f"atom_conf: atoms with two configurations: {conf!r}")
+                done.add((i, level))
+                if level > priority.get(i, -1):
+                    chosen[i], priority[i] = conf, level
+        if self._abs_iunique:
+            iabs, zabs = self._xs.absorber_unique_idx, self.absorber.Z
+            same = [chosen.get(i) for i, atom in enumerate(atoms) if (atom.iunique, atom.z) == (iabs, zabs)]
+            if any(conf is not same[0] for conf in same):
+                logger.warning(
+                    f"atom_conf: the atoms of the absorber site iunique={iabs} have different configurations, only the "
+                    f"one with istruct={self._xs.absorber_idx} is calculated -> choose it with `Atom(istruct=...)`"
+                )
+        self._warn_charge(atoms, chosen, bool(charge_free))
+        for conf in confs:
+            z = next((atoms[i].z for i, c in chosen.items() if c is conf), 0)
+            inner = [orbital for orbital in conf.orbitals if orbital in core_orbitals(z)]
+            if inner:
+                logger.warning(
+                    f"atom_conf: {', '.join(inner)} of {Element.from_Z(z)} are inner orbitals, `orbitals` is for the "
+                    "valence ones -> check that it is what you want (the core hole is made by FDMNES from `edge`)"
+                )
+
+        lines: list[str] = []
+        dilate: list[str] = []
+        for conf in confs:
+            found = [i for i, c in chosen.items() if c is conf]
+            orbitals = " ".join(
+                "{} {} {}".format(*parse_orbital(orbital), nel) for orbital, nel in conf.orbitals.items()
+            )
+            #: FDMNES reads 300 characters
+            for part in (sorted(found)[i : i + 40] for i in range(0, len(found), 40)):
+                text = f"{self.spacer}{len(part)} {' '.join(str(i + 1) for i in part)} {len(conf.orbitals)} {orbitals}"
+                note = f" ! {conf!r}"
+                lines.append(text + note if len(text + note) < 300 else text)
+                for orbital, value in (conf.dilate or {}).items():
+                    iorb = list(conf.orbitals).index(orbital) + 1
+                    dilate.append(f"{self.spacer}{len(lines)} {iorb} {value}")
+        if not lines:
+            logger.warning("atom_conf: none of these atoms is in the cluster -> not written")
+            return charge_free
+        cards = [Card(keyword=KEYWORDS["atom_conf"], lines=lines)]
+        if dilate:
+            dilate += self._dilate_absorber(structure, atoms, chosen)
+            cards.append(Card(keyword="Dilatorb", lines=dilate))
+        return cards + charge_free
+
+    def _dilate_absorber(
+        self, structure: list[Card], atoms: list[WrittenAtom], chosen: dict[int, AtomConf]
+    ) -> list[str]:
+        """Lines of `Dilatorb` for the excited absorber (configuration 0)"""
+        if structure[0].keyword == "Absorber":
+            absorbers = [int(structure[0].lines[0]) - 1]
+        else:
+            absorbers = [i for i, atom in enumerate(atoms) if atom.z == self.absorber.Z]
+        found: list[list[tuple[int, float]]] = []
+        for i in absorbers:
+            conf = chosen.get(i)
+            dilate = (conf.dilate or {}) if conf else {}
+            found.append([(list(conf.orbitals).index(orb) + 1, val) for orb, val in dilate.items()] if conf else [])
+        if any(lines != found[0] for lines in found):
+            raise ValueError(
+                "atom_conf: the absorber atoms must have the same orbitals dilated -> choose one with `f.absorber = index`"
+            )
+        return [f"{self.spacer}0 {iorb} {value} ! excited absorber" for iorb, value in found[0]]
+
+    def _warn_charge(self, atoms: list[WrittenAtom], chosen: dict[int, AtomConf], charge_free: bool) -> None:
+        """Warning if the cell or molecule is not neutral: FDMNES stops without `Chfree`"""
+        electrons = 0.0
+        for i, conf in chosen.items():
+            default = fdmnes_configuration(atoms[i].z)
+            if any(orb.endswith("f") for orb in conf.orbitals):
+                return  #: default f electrons not known (see `fdmnes_configuration()`)
+            electrons += atoms[i].weight * sum(nel - default.get(orb, 0) for orb, nel in conf.orbitals.items())
+        if abs(electrons) > 1e-4 and not charge_free:
+            logger.warning(
+                f"atom_conf: the charge is {-electrons:+.4g}, not neutral, FDMNES stops -> change the electrons "
+                "(e.g. in 4s or 4p) or use `charge_free=True`"
+            )
+
     def _screening_cards(self, values: dict[str, Any]) -> list[Card]:
         """Screening of the core hole: `[n l] charge`"""
         value: Screening | int | float | bool | None = values["screening"]
@@ -642,7 +814,7 @@ class FdmnesXasInput(FdmnesParams):
         orbital = screening.orbital or default_screening_orbital(self.absorber.Z)
         n, l = parse_orbital(orbital)
         occupied = fdmnes_configuration(self.absorber.Z)
-        if occupied.get(orbital, 0) + screening.charge > 2 * (2 * l + 1):
+        if not self.atom_conf and occupied.get(orbital, 0) + screening.charge > 2 * (2 * l + 1):
             logger.warning(
                 f"screening: the {orbital} orbital of {self.absorber.symbol} has no place for {screening.charge} electrons, "
                 f"FDMNES may stop -> give another one, e.g. Screening(orbital='{max(int(x[0]) for x in occupied)}p', charge=0.5)"
@@ -726,6 +898,7 @@ class FdmnesXasInput(FdmnesParams):
                 ],
             ),
             Section(title="Self-consistency", cards=self._scf_cards(values)),
+            Section(title="Atoms", cards=self._atom_conf_cards(values, structure)),
             Section(title="Extra", cards=self._extra_cards()),
             Section(title=f"Structure ({self.struct_type})", cards=structure),
             Section(title="Convolution", cards=self._convolution_cards(values)),
@@ -953,6 +1126,8 @@ class FdmnesXasInput(FdmnesParams):
         params_dict["outdir"] = str(self.outdir)
         if isinstance(self.polarize, list):
             params_dict["polarize"] = [self._model_record(pol) for pol in self.polarize]
+        if isinstance(self.atom_conf, list):
+            params_dict["atom_conf"] = [self._model_record(conf) for conf in self.atom_conf]
         if isinstance(self.screening, Screening):
             params_dict["screening"] = self._model_record(self.screening)
 

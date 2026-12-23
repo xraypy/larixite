@@ -19,6 +19,7 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+from pymatgen.core import Element
 
 #: angular momentum of the orbitals
 ORBITAL_L = {"s": 0, "p": 1, "d": 2, "f": 3}
@@ -149,6 +150,121 @@ class Screening(CardModel):
     charge: NotNegative = Field(description="number of electrons (FDMNES default: 1)")
 
 
+def _index(value: Any) -> Any:
+    """Index from 0"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not hasattr(value, "__index__") or value < 0:
+        raise ValueError(f"needs an index, from 0 (got {value!r})")
+    return value.__index__()
+
+
+Index = Annotated[int, BeforeValidator(_index)]
+
+
+class Atom(CardModel):
+    """An atom of the structure, with the indexes given by `show_unique_sites()`
+
+    Give `iunique` or `istruct`, not both.
+
+    Examples
+    --------
+    Atom(iunique=1)            #: inequivalent site 1 (same as only the number 1)
+    Atom(istruct=16)           #: a single atom, e.g. of a supercell
+    Atom(iunique=0, isite=1)   #: second element on the site, e.g. Ti in (Fe, Ti)
+    """
+
+    iunique: Index | None = Field(None, description="index of the inequivalent site")
+    istruct: Index | None = Field(None, description="index in the pymatgen structure")
+    isite: Index = Field(0, description="index of the element, if several share the site")
+
+    @model_validator(mode="after")
+    def _check_index(self) -> "Atom":
+        if (self.iunique is None) == (self.istruct is None):
+            raise ValueError("Atom: give `iunique` or `istruct`" + ("" if self.iunique is None else ", not both"))
+        return self
+
+
+def _atoms(value: Any) -> Any:
+    """Element, or site(s): `iunique` or Atom(...) (also as dictionary, from the YAML)"""
+    if isinstance(value, str):
+        try:
+            return Element(value.strip()).symbol
+        except ValueError:
+            raise ValueError(f"{value!r} is not an element") from None
+    if isinstance(value, Element):
+        return value.symbol
+    items = list(value) if isinstance(value, (list, tuple, range)) else [value]
+    if not items:
+        raise ValueError(f"needs an element, `iunique` or Atom(...) (got {value!r})")
+    out: list[int | Atom] = []
+    for item in items:
+        if isinstance(item, dict):
+            item = Atom(**item)
+        if not isinstance(item, Atom):
+            try:
+                item = _index(item)
+            except ValueError:
+                item = None
+        if item is None:
+            raise ValueError(f"needs an element, `iunique` (from 0) or Atom(...) (got {value!r})")
+        out.append(item)
+    return out[0] if len(out) == 1 else tuple(out)
+
+
+def _per_orbital(value: Any) -> Any:
+    """{orbital: number}"""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"needs the orbitals with their values, e.g. {{'3d': 5}} (got {value!r})")
+    return {_orbital(key): to_number(val) for key, val in value.items()}
+
+
+Atoms = Annotated[str | int | Atom | tuple[int | Atom, ...], BeforeValidator(_atoms)]
+PerOrbital = Annotated[dict[str, int | float], BeforeValidator(_per_orbital)]
+
+
+class AtomConf(CardModel):
+    """Electrons in the valence orbitals of some atoms, instead of those of the neutral atom
+
+    Give only the valence orbitals to change (or to expand with `dilate`): the others,
+    and the core, keep the default electrons. An orbital empty by default can be added,
+    e.g. 4p in Fe. The core hole is not given here, FDMNES makes it from the edge.
+
+    The same configuration is given to all the atoms chosen: those of an element, or of an inequivalent site (number `iunique` of
+    `show_unique_sites()`), or given with `Atom(...)`, or a list of them (same element). The most precise choice has priority:
+    `istruct`, then `iunique`, then the element.
+
+    Examples
+    --------
+    AtomConf(atoms="Fe", orbitals={"3d": 5, "4p": 1})
+    AtomConf(atoms=1, orbitals={"3d": 5, "4s": 3})
+    AtomConf(atoms=Atom(istruct=3), orbitals={"3d": 5, "4s": 3})
+    AtomConf(atoms=[Atom(istruct=1), Atom(istruct=3)], orbitals={"3d": 5, "4s": 3})
+    AtomConf(atoms="O", orbitals={"2s": 2, "2p": 4}, dilate={"2p": 0.3})
+    """
+
+    atoms: Atoms = Field(description="element, `iunique` or Atom(...), or several of them")
+    orbitals: PerOrbital = Field(description="number of electrons in the valence orbitals to change, e.g. {'3d': 5, '4p': 1}")
+    dilate: PerOrbital | None = Field(
+        None, description="expansion of these orbitals, e.g. {'2p': 0.3}: +30% (negative: contraction)"
+    )
+
+    @model_validator(mode="after")
+    def _check_orbitals(self) -> "AtomConf":
+        for orbital, nel in self.orbitals.items():
+            most = 2 * (2 * parse_orbital(orbital)[1] + 1)
+            if not 0 <= nel <= most:
+                raise ValueError(f"orbitals: {orbital} has from 0 to {most} electrons (got {nel})")
+        for orbital, value in (self.dilate or {}).items():
+            if orbital not in self.orbitals:
+                raise ValueError(f"dilate: give also the electrons of {orbital} in `orbitals`")
+            if value <= -1:
+                raise ValueError(f"dilate: {orbital} cannot be contracted by 100% or more (got {value})")
+        return self
+
+
 #: orbital screening the core hole if not given: (last Z, orbital)
 #: (FDMNES `general.f90`, subroutine `Screendef`, version 2026.03.10)
 _SCREENING_ORBITALS = (
@@ -160,6 +276,12 @@ _SCREENING_ORBITALS = (
 def default_screening_orbital(z: int) -> str:
     """Orbital chosen by FDMNES to screen the core hole of the element with atomic number `z`"""
     return next(orbital for last, orbital in _SCREENING_ORBITALS if z <= last)
+
+
+def core_orbitals(z: int) -> set[str]:
+    """Inner orbitals of an element: those of the noble gas before it"""
+    shells = {2: "1s", 10: "2s 2p", 18: "3s 3p", 36: "3d 4s 4p", 54: "4d 5s 5p", 86: "4f 5d 6s 6p"}
+    return {orbital for noble, names in shells.items() if noble < z for orbital in names.split()}
 
 
 def fdmnes_configuration(z: int) -> dict[str, int]:
