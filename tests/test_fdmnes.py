@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -88,15 +89,29 @@ def test_struct2fdmnes_from_path_or_text() -> None:
         ("Fe2.646Ti.354O4_magnetite_Bosi2009_AMCSD4820.cif", "Ti", [(22, 0.177), (26, 0.823)]),
         ("Fe2.646Ti.354O4_magnetite_Bosi2009_AMCSD4820.cif", "Fe", [(22, 0.177), (26, 0.823)]),
         ("K.87H6.13Fe2.79S2O14_jarosite_Basciano2007_AMCSD4438.cif", "Fe", [(1, 0.13), (19, 0.87), (26, 0.93)]),
-        ("Fe3O4_cub_fracOcc_Levy2012_ICSD-183969.cif", "Fe", [(26, 0.5), (26, 0.5)]),
+        #: Fe2+ and Fe3+ on the same site
+        ("Fe3O4_cub_fracOcc_Levy2012_ICSD-183969.cif", "Fe", []),
     ],
 )
 def test_partial_occupancy_crystal(filename: str, absorber: str, expected: list[tuple[int, float]]) -> None:
-    """Each species has its own occupancy, whatever the absorber"""
+    """Each element has its own occupancy, whatever the absorber"""
     f = FdmnesXasInput(CIF_ZNO.parent / filename, absorber=absorber, struct_type="crystal")
     atoms = dict(parse_cards(f.get_input()))["Crystal"][1:]
     partial = sorted((int(row[0]), float(row[4])) for row in atoms if float(row[4]) < 1)
     assert partial == expected
+
+
+def test_oxidation_states_on_a_site(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fe2+ and Fe3+ on the same site are one Fe: FDMNES would ignore the second one"""
+    f = FdmnesXasInput(CIF_FE3O4, absorber="Fe", struct_type="crystal")
+    text = f.get_input()
+    atoms = dict(parse_cards(text))["Crystal"][1:]
+    assert [(row[0], float(row[4])) for row in atoms] == [("26", 1), ("26", 1), ("8", 1)]
+    assert "Fe2+:0.5 Fe3+:0.5" in text  #: kept in the comment
+    monkeypatch.setattr(logging.getLogger("larixite.fdmnes"), "propagate", True)
+    f.struct_type = "cif"
+    f.get_input()
+    assert any("several oxidation states" in r.getMessage() for r in caplog.records)
 
 
 def test_format_occupancy() -> None:

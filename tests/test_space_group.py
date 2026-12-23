@@ -40,8 +40,11 @@ def expand(text: str) -> list[tuple[int, float, np.ndarray]]:
 
 
 def assert_same_atoms(xs: XasStructureCif, text: str) -> None:
+    #: one atom per element on a site, whatever its oxidation states
     expected = [
-        (sp.Z, occ, site.frac_coords) for site in xs.struct for sp, occ in site.species.items()
+        (z, sum(occ for sp, occ in site.species.items() if sp.Z == z), site.frac_coords)
+        for site in xs.struct
+        for z in {sp.Z for sp in site.species}
     ]
     atoms = expand(text)
     assert len(atoms) == len(expected)

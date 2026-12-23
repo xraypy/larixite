@@ -178,6 +178,23 @@ def fix_origin(cards: Cards) -> Cards:
     return [(key, [["227:2"]] if rows == [["227:1"]] else rows) for key, rows in cards]
 
 
+def merge_oxidation_states(cards: Cards) -> Cards:
+    """Correct Fe2+ and Fe3+ on the same site of Fe3O4: they were two atoms, now a single one
+
+    (fixed after 8ebe8f3, see `test_oxidation_states_on_a_site`)
+    """
+    out: Cards = []
+    for key, rows in cards:
+        if key == "Crystal":
+            assert rows[1][:4] == rows[2][:4] and rows[1][4] == rows[2][4] == "0.500"
+            rows = [rows[0], [*rows[1][:4], "1.000"], *rows[3:]]
+        elif key == "Absorber":
+            assert rows == [["2"]]
+            rows = [["1"]]
+        out.append((key, rows))
+    return out
+
+
 def drop_occupancy(cards: Cards) -> Cards:
     """Cards without the occupancy (5th column) of the `Crystal` atoms"""
     return [
@@ -224,4 +241,6 @@ def compare_with_reference(name: str) -> dict[str, str]:
     ref, new = read_reference()[name], parse_cards(CASES[name].get_input())
     if name in WRONG_OCCUPANCY:
         ref, new = drop_occupancy(ref), drop_occupancy(new)
+    if CASES[name].struct == FE3O4:
+        ref = merge_oxidation_states(ref)
     return compare_cards(ref, new)

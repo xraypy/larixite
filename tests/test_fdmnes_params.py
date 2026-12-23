@@ -196,7 +196,7 @@ def test_absorber_element_and_index(capsys: pytest.CaptureFixture[str]) -> None:
 
 @pytest.mark.parametrize("path,element", [(FE3O4, "Fe"), (MAGNETITE, "Fe")])
 def test_absorber_every_line(path: Path, element: str, tmp_path: Path) -> None:
-    """The index is the line of the `Crystal` list, also for the species sharing a site"""
+    """The index is the line of the `Crystal` list, also for the elements sharing a site"""
     f = FdmnesXasInput(path, absorber=element, struct_type="crystal", outdir=tmp_path)
     atoms = cards(f)["Crystal"][1:]
     for i, row in enumerate(atoms):

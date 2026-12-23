@@ -127,15 +127,16 @@ def _to_element(value: str | Element) -> Element:
 
 
 class CrystalAtom(BaseModel):
-    """A line of the `Crystal` list of atoms: one species on a site"""
+    """A line of the `Crystal` list of atoms: one element on a site"""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     group: int  #: index of the site in the list of sites used
     istruct: int  #: index of the site in `XasStructure.struct`
     site: Site
-    species: Element | Species | DummySpecies
-    occupancy: float
+    species: Element | Species | DummySpecies  #: the element, if it has several oxidation states on the site
+    occupancy: float  #: total of the element on the site
+    label: str  #: species with their occupancies, e.g. `Fe2+:0.5 Fe3+:0.5`
     wyckoff: str
 
 
@@ -177,7 +178,6 @@ class FdmnesXasInput(FdmnesParams):
     _jobs: list[Path] = PrivateAttr(default_factory=list)
     _modified_cache: bool | None = PrivateAttr(default=None)
     _auto_edge: bool = PrivateAttr(default=True)  #: edge chosen from the absorber
-    _abs_species: str | None = PrivateAttr(default=None)  #: species of the absorber line, if chosen by index
 
     def __init__(
         self,
@@ -289,7 +289,6 @@ class FdmnesXasInput(FdmnesParams):
             self._xs = xs
         super().__setattr__("absorber", elem)
         super().__setattr__("absorber_site_only", idx is not None)
-        self._abs_species = species
         if self._auto_edge:
             super().__setattr__("edge", default_edge(elem.Z))
         if idx is not None:
@@ -321,7 +320,7 @@ class FdmnesXasInput(FdmnesParams):
             else self._xs.absorber_unique_idx
         )
         lines = [
-            (i, str(atom.species))
+            i
             for i, atom in enumerate(self._crystal_atoms())
             if atom.group == group and atom.species.Z == self._xs.absorber.Z
         ]
@@ -329,8 +328,7 @@ class FdmnesXasInput(FdmnesParams):
             errmsg = f"[{self._xs.label}] absorber site not found in the crystal atom list"
             logger.error(errmsg)
             raise ValueError(errmsg)
-        #: several species of the element on the site, e.g. Fe2+ and Fe3+
-        return next((i for i, name in lines if name == self._abs_species), lines[-1][0])
+        return lines[0]
 
     def show_params(self) -> None:
         """Print all the parameters: attribute, value and description"""
@@ -379,7 +377,6 @@ class FdmnesXasInput(FdmnesParams):
             "label": self._xs.label,
             "frame": self._xs.frame,
             "absorber_idx": int(self._xs.absorber_idx),
-            "absorber_species": self._abs_species,
             "modified": modified,
             "modifications": modifications,
         }
@@ -479,11 +476,10 @@ class FdmnesXasInput(FdmnesParams):
             ]
             for atom in self._crystal_atoms():
                 site, elem = atom.site, atom.species
-                elstr = str(elem) if site.is_ordered else f"{elem}:{atom.occupancy:.4}"
                 #: fractional coordinates reduced to [0, 1) as FDMNES does (see `wrap_frac_coord`)
                 fa, fb, fc = (wrap_frac_coord(float(x)) for x in (site.a, site.b, site.c))
                 lines.append(
-                    f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {format_occupancy(atom.occupancy)} !{site.label:>4s} {atom.wyckoff:>4s} {elstr:>4s}"
+                    f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {format_occupancy(atom.occupancy)} !{site.label:>4s} {atom.wyckoff:>4s} {atom.label:>4s}"
                 )
             #: absorber: all sites of the absorbing element, or only the absorber atom (numbered from 1)
             if self.absorber_site_only:
@@ -501,6 +497,12 @@ class FdmnesXasInput(FdmnesParams):
                 errmsg = "a single absorber atom (`absorber` as index, `absorber_site_only`) is not possible with struct_type 'cif' -> use 'crystal'"
                 logger.error(errmsg)
                 raise NotImplementedError(errmsg)
+            for _, site, *_ in self._xs.unique_sites:
+                if len({sp.Z for sp in site.species}) < len(site.species):
+                    logger.warning(
+                        f"site {site.label} has several oxidation states of an element ({site.species_string}), "
+                        "not treated by FDMNES when it reads the CIF -> use struct_type 'crystal'"
+                    )
             return [
                 self._card("Z_absorber", self.absorber.Z),
                 self._card("Cif_file", self._cif_filename()),
@@ -529,7 +531,11 @@ class FdmnesXasInput(FdmnesParams):
         raise AttributeError(errmsg)
 
     def _crystal_atoms(self) -> list[CrystalAtom]:
-        """Atoms of the `Crystal` list, one per species on a site with its own occupancy
+        """Atoms of the `Crystal` list, one per element on a site with its own occupancy
+
+        Different oxidation states of an element on the same site (e.g. Fe2+ and Fe3+) are
+        one atom with the total occupancy: they are the same for FDMNES, which would ignore
+        all of them but the first, leaving the site partially empty (version 2026.03.10).
 
         The inequivalent sites, or all the sites if the cell is not in a setting of its
         space group. Partial occupancy is treated by FDMNES.
@@ -545,13 +551,24 @@ class FdmnesXasInput(FdmnesParams):
                 (idx, istruct, site, wyckoff)
                 for idx, site, istruct, _, _, wyckoff in self._xs.unique_sites
             ]
-        return [
-            CrystalAtom(
-                group=group, istruct=istruct, site=site, species=species, occupancy=occ, wyckoff=wyckoff
-            )
-            for group, istruct, site, wyckoff in sites
-            for species, occ in site.species.items()
-        ]
+        atoms: list[CrystalAtom] = []
+        for group, istruct, site, wyckoff in sites:
+            elements: dict[int, list[tuple[Any, float]]] = {}
+            for species, occ in site.species.items():
+                elements.setdefault(species.Z, []).append((species, occ))
+            for z, found in elements.items():
+                atoms.append(
+                    CrystalAtom(
+                        group=group,
+                        istruct=istruct,
+                        site=site,
+                        species=found[0][0] if len(found) == 1 else Element.from_Z(z),
+                        occupancy=sum(occ for _, occ in found),
+                        wyckoff=wyckoff,
+                        label=str(found[0][0]) if site.is_ordered else " ".join(sorted(f"{sp}:{occ:.4}" for sp, occ in found)),
+                    )
+                )
+        return atoms
 
     def _card(self, keyword: str, *values: object) -> Card:
         """Card with its values, one per line, indented by `self.spacer`"""
@@ -1079,7 +1096,6 @@ class FdmnesXasInput(FdmnesParams):
             )
         xs.modifications = list(record.get("modifications", []))
         inp = cls(xs, **kwargs)
-        inp._abs_species = record.get("absorber_species")
         inp._compare_with_file(yamlpath.parent / f"{inp.fileout_prefix}.inp")
         return inp
 
