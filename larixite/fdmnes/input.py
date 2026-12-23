@@ -166,8 +166,10 @@ class FdmnesXasInput:
         if self.fileout_prefix is None:
             self.fileout_prefix = "job"
         #: parameters
-        if self.params is None:
-            self.params = FDMNES_DEFAULT_PARAMS
+        #: always a copy: neither the defaults nor the dict given by the user are modified
+        self.params = dict(
+            FDMNES_DEFAULT_PARAMS if self.params is None else self.params
+        )
         self.params["Green"] = self.green
         self.params["SCF"] = self.scf
         #: radius

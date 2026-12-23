@@ -14,6 +14,11 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 
 ## [2026.2.0 - not released yet]
 
+### General
+
+    - Python >= 3.11 is now required (was >= 3.9); CI tests run on 3.11 to 3.14
+    - Added a `pre-commit` configuration (ruff, mypy) and extended the `dev` optional dependencies
+
 ### `fdmnes`
 
     - Split `fdmnes.py` into a `fdmnes` package (`fdmnes/input.py`) with refactored input handling; `FdmnesXasInput` and `struct2fdmnes` remain importable from `larixite.fdmnes` as before
@@ -24,14 +29,25 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Added `dump_params()` / `from_yaml()` to store and restore a `FdmnesXasInput` configuration as YAML
     - Extended `write_sbatch()` with `nnodes`, `mem_per_cpu`, `walltime`, `constraint`, `partition` options (default `ncpus` raised from 8 to 12)
     - Removed the `get_vmax()`/`get_rself()` helper methods; `vmax`/`rself` are now rendered directly from their attribute values (also fixes `Vmax` previously always being written as `-6` regardless of the value set)
+    - `write_input()` stores the structure used as pymatgen JSON (`{fileout_prefix}_struct.json`) and `from_yaml()` restores it from there, with its absorber site and modifications, without reading the source file. **Known limitation**: for `struct_type="molecule"` jobs built from a crystal with partially occupied sites, the random cluster used is not stored, so the restored one may differ
+    - `write_input()` writes a `provenance.yaml` record in the job directory: source structure file and its sha256, structure used, modifications, larixite version
+    - `struct_type="cif"` with a modified structure: a new CIF file (`{fileout_prefix}_struct.cif`) is written instead of copying the source one
+    - Added `absorber_site_only` option (`struct_type="crystal"` only): calculate only the inequivalent site of the absorber atom (`Absorber`) instead of all sites of the absorbing element (`Z_absorber`)
+    - Fractional coordinates in the `Crystal` list are wrapped into [0, 1) as FDMNES does
+    - `FdmnesXasInput` raises a `ValueError` if `absorber` differs from the absorber of the given `XasStructure`
+    - `examples/fdmnes_xas_workflow.ipynb` rewritten: full workflow, structure modifications and Mn-doped ZnO supercell
 
 ### `struct`
 
     - Migration of coordination environment analysis and visualization from `struct2xas` into separate modules `analyze` and `visualize` (new `py3Dmol`-based 3D visualization, new `pyproject.toml` dependency)
+    - Added `XasStructure.modify()` to modify a structure with a function or a pymatgen Transformation, recording a note in `modifications`; `is_modified()` compares the structure with its source file
+    - Added `get_structure_from_pmg()` to get a `XasStructure` from a pymatgen `Structure` or `Molecule`, and `read_pmg_structure()` to read a CIF/XYZ file into a pymatgen object
+    - The absorber atom is identified by a site property, so it is followed when the structure is modified (sites reordered, removed, substituted or copied in a supercell); added `absorber_unique_idx`
 
 ### Bug fixes
 
     - Fix `FdmnesXasInput(optimize=True)` not actually enabling `SCF` in the generated input despite logging "SCF enabled" (regression introduced during the `fdmnes` refactor, caught before release; affects the web app's FDMNES "optimize" option)
+    - Fix FDMNES parameters leaking between `FdmnesXasInput` objects: the default parameters were shared (and modified) by all the inputs created without `params`; a `params` dictionary given by the user is now copied too
     - Restore `from larixite.fdmnes import logger`, broken by the module split (used in `examples/fdmnes_xas_workflow.ipynb`)
     - Fix `cif2feffinp` docstring referring to a non-existent `cif_sites()` function: it now documents how to list valid `absorber_site` values via `cif_cluster(...).atom_sites` / `.atom_site_labels` or `get_structure(...).show_unique_sites()` (#19)
     - `CIF_Cluster.absorber_sites` now holds 1-based unique-site indexes, consistent with `atom_sites` and the `absorber_site` argument (was 0-based)

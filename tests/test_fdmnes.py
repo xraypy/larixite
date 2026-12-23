@@ -11,6 +11,7 @@ from larixite import get_amcsd, __version__ as larixite_version
 from larixite.utils import get_logger
 from larixite.struct import get_structure
 from larixite.fdmnes import FdmnesXasInput
+from larixite.fdmnes.input import FDMNES_DEFAULT_PARAMS
 
 logger = get_logger("larixite.test")
 
@@ -63,6 +64,28 @@ CIF_ZNO = Path(__file__).parent / "structs" / "ZnO_mp-2133.cif"
 def _input_body(fdm):
     """FDMNES input text without the header lines (timestamp and versions)"""
     return fdm.get_input().split("\n")[3:]
+
+
+def test_params_not_shared_between_inputs() -> None:
+    """Changing the parameters of an input affects neither the others nor the defaults"""
+    defaults = FDMNES_DEFAULT_PARAMS.copy()
+    f = FdmnesXasInput(CIF_ZNO, absorber="Zn", green=True, scf=False)
+    body = _input_body(f)
+    g = FdmnesXasInput(CIF_ZNO, absorber="Zn", green=False, scf=True, vmax=-6)
+    g.params["Quadrupole"] = True
+    assert _input_body(f) == body
+    assert FdmnesXasInput(CIF_ZNO, absorber="Zn").params["Quadrupole"] is False
+    assert FDMNES_DEFAULT_PARAMS == defaults
+
+
+def test_params_given_by_user_not_modified() -> None:
+    """The dict given at creation is copied"""
+    user_params = {**FDMNES_DEFAULT_PARAMS, "Quadrupole": True}
+    before = user_params.copy()
+    f = FdmnesXasInput(CIF_ZNO, absorber="Zn", scf=True, params=user_params)
+    assert f.params["Quadrupole"] is True
+    assert f.params["SCF"] is True
+    assert user_params == before
 
 
 def test_from_yaml_roundtrip_defaults(tmp_path):
