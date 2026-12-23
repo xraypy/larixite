@@ -24,13 +24,20 @@ from pymatgen.io.cif import CifWriter
 from larixite.struct import get_structure, get_structure_from_text, get_structure_from_pmg
 from larixite.struct.xas import ABSORBER_TAG, XasStructure
 from larixite.struct.xas_cif import XasStructureCif
-from larixite.utils import get_logger, strict_ascii, isotime, read_textfile
+from larixite.fdmnes.cards import Card, DeprecationError, Section, render_input
+from larixite.utils import get_logger, isotime, read_textfile
 from larixite.version import __version__ as larixite_version
 
 
 logger = get_logger("larixite.fdmnes")
 
 TEMPLATE_FOLDER = Path(Path(__file__).parent.parent, "templates")
+
+REMOVED_TEMPLATE = (
+    "the FDMNES input template (`tmplpath`, `template`) was removed in larixite 2026.2.0: "
+    "larixite writes the input file from the parameters of `FdmnesXasInput`; "
+    "to write your own text use `write_input(inputtext=...)`"
+)
 
 FDMNES_DEFAULT_PARAMS = {  #: "FDMNES key name": True/False
     "Energpho": False,
@@ -127,7 +134,7 @@ class FdmnesXasInput:
     pself: float = 0.025  #: initial weight for the SCF calculation
     vmax: float | str | None = None  #: maximum potential value for molecules
     fileout_prefix: str | None = None  #: prefix for the FDMNES job (deafault: "job" / extension: .inp)
-    tmplpath: str | Path | None = None  #: path to the templates directory
+    tmplpath: None = None  #: removed in 2026.2.0 (the input file is not based on a template anymore)
     params: dict[str, bool] | None = None  #: enable/disable parameters for FDMNES
     optimize: bool = False  #: optimize the input parameters
     spacer: str = "   "  #: spacer string for the FDMNES input text
@@ -190,11 +197,6 @@ class FdmnesXasInput:
             self.struct_type = self._xs.struct_type
         else:
             self._xs.struct_type = self.struct_type
-        #: template
-        if self.tmplpath is None:
-            self.tmplpath = Path(TEMPLATE_FOLDER)
-        if isinstance(self.tmplpath, str):
-            self.tmplpath = Path(self.tmplpath)
         #: absorption edge
         self.validate_edge()
         #: optimize params
@@ -231,6 +233,8 @@ class FdmnesXasInput:
 
     def __setattr__(self, name: str, value):
         """Sync green/scf with params dict on assignment"""
+        if name == "tmplpath" and value is not None:
+            raise DeprecationError(REMOVED_TEMPLATE)
         super().__setattr__(name, value)
         if name == "green" and hasattr(self, "params") and self.params is not None:
             self.params["Green"] = value
@@ -358,7 +362,12 @@ class FdmnesXasInput:
         return params
 
     def get_structure(self, struct_type: str | None = None) -> str:
-        """Get the structure section of the input
+        """Get the text of the structure section of the input (see `get_structure_cards()`)"""
+        cards = self.get_structure_cards(struct_type=struct_type)
+        return "\n".join(line for card in cards for line in card.render())
+
+    def get_structure_cards(self, struct_type: str | None = None) -> list[Card]:
+        """Get the cards of the structure section of the input
 
         Parameters
         ------------
@@ -391,30 +400,20 @@ class FdmnesXasInput:
             logger.error(errmsg)
             raise AttributeError(errmsg)
         logger.debug(f"Generating structure section for {struct_type}")
-        structout = []
         if "crys" in struct_type.lower():
-            #: absorber: all sites of the absorbing element, or only the site of the absorber atom
-            structout.append("Z_absorber")
-            structout.append(f"{self.spacer}{self.absorber.Z}")
-            iabs_line = len(structout) - 2
-            abs_unique = self._xs.absorber_unique_idx if self.absorber_site_only else None
-            iatom = 0  #: atom number in the FDMNES `Crystal` list
             #: space group
             spgrp = self._xs.space_group
             if spgrp == 1:  #: FDMNES doesn't recognize 1 as a space group -> `P1`
                 spgrp = "P1"
             if spgrp == 2:  #: FDMNES doesn't recognize 2 as a space group -> `P-1`
                 spgrp = "P-1"
-            structout.append("Spgroup")
-            structout.append(f"{self.spacer}{spgrp}")
-            #: occupancy
-            structout.append("Occupancy")
             #: crystal
-            structout.append("Crystal")
+            abs_unique = self._xs.absorber_unique_idx if self.absorber_site_only else None
+            abs_atom: int | None = None  #: number of the absorber atom in the `Crystal` list
             lattice = self._xs.sym_struct.lattice
-            structout.append(
+            atoms: list[str] = [
                 f"{self.spacer}{lattice.a} {lattice.b} {lattice.c} {lattice.alpha} {lattice.beta} {lattice.gamma}"
-            )
+            ]
             for (
                 idx,
                 site,
@@ -434,25 +433,34 @@ class FdmnesXasInput:
                     #: fractional coordinates reduced to [0, 1) as FDMNES does (see `wrap_frac_coord`)
                     fa, fb, fc = (wrap_frac_coord(float(x)) for x in (site.a, site.b, site.c))
                     sitestr = f"{elem.Z:>3d} {fa:15.10f} {fb:15.10f} {fc:15.10f} {occupancy:>5.3f} !{site.label:>4s} {wyckoff:>4s} {elstr:>4s}"
-                    structout.append(sitestr)
-                    iatom += 1
+                    atoms.append(sitestr)
                     if idx == abs_unique and elem.Z == self._xs.absorber.Z:
-                        structout[iabs_line] = "Absorber"
-                        structout[iabs_line + 1] = f"{self.spacer}{iatom}"
-            if abs_unique is not None and structout[iabs_line] != "Absorber":
+                        abs_atom = len(atoms) - 1  #: the first line is the lattice
+            #: absorber: all sites of the absorbing element, or only the site of the absorber atom
+            if abs_unique is None:
+                absorber = self._card("Z_absorber", self.absorber.Z)
+            elif abs_atom is not None:
+                absorber = self._card("Absorber", abs_atom)
+            else:
                 errmsg = f"[{self._xs.label}] absorber site not found in the crystal atom list"
                 logger.error(errmsg)
                 raise ValueError(errmsg)
-        elif "cif" in struct_type.lower():
+            return [
+                absorber,
+                self._card("Spgroup", spgrp),
+                self._card("Occupancy"),
+                Card(keyword="Crystal", lines=atoms),
+            ]
+        if "cif" in struct_type.lower():
             if self.absorber_site_only:
                 errmsg = "`absorber_site_only` is implemented for struct_type 'crystal' only"
                 logger.error(errmsg)
                 raise NotImplementedError(errmsg)
-            structout.append("Z_absorber")
-            structout.append(f"{self.spacer}{self.absorber.Z}")
-            structout.append("Cif_file")
-            structout.append(f"{self.spacer}{self._cif_filename()}")
-        elif "mol" in struct_type.lower():
+            return [
+                self._card("Z_absorber", self.absorber.Z),
+                self._card("Cif_file", self._cif_filename()),
+            ]
+        if "mol" in struct_type.lower():
             #: build the cluster and map by distance from absorber at (0,0,0)
             mol = self._xs.cluster
             map_mol_by_dist = [(0, 0)]
@@ -460,75 +468,146 @@ class FdmnesXasInput:
                 isite = i + 1
                 dist = mol.get_distance(0, isite)
                 map_mol_by_dist.append((isite, dist))
-            #: absorber
-            structout.append("Absorber")
-            structout.append("   1")
-            #: molecule
-            structout.append("Molecule")
-            structout.append(f"{self.spacer}1.0 1.0 1.0 90.0 90.0 90.0")
+            atoms = [f"{self.spacer}1.0 1.0 1.0 90.0 90.0 90.0"]
             for i, dist in sorted(map_mol_by_dist, key=lambda x: x[1]):
                 site = mol[i]
                 if not len(site.species) == 1:
                     raise NotImplementedError("TODO: partial site occupancy")
                 el = site.species.elements[0]
-                structout.append(
+                atoms.append(
                     f"{el.Z:>3d} {site.x:15.10f} {site.y:15.10f} {site.z:15.10f} ! {site.label:>6s} {dist:10.5f}"
                 )
-        else:
-            errmsg = f"Structure type `{struct_type}` not supported"
-            logger.error(errmsg)
-            raise AttributeError(errmsg)
-        return "\n".join(structout)
+            return [self._card("Absorber", 1), Card(keyword="Molecule", lines=atoms)]
+        errmsg = f"Structure type `{struct_type}` not supported"
+        logger.error(errmsg)
+        raise AttributeError(errmsg)
+
+    def _card(self, keyword: str, *values: object) -> Card:
+        """Card with its values, one per line, indented by `self.spacer`"""
+        return Card.of(keyword, *values, spacer=self.spacer)
+
+    def _enabled(self, params: dict[str, bool], *names: str) -> list[Card]:
+        """Cards without values, those enabled in `params`"""
+        return [self._card(name) for name in names if params.get(name) is True]
+
+    def _valued(self, params: dict[str, bool], **values: object) -> list[Card]:
+        """Cards with a value, those enabled in `params`"""
+        cards: list[Card] = []
+        for name, value in values.items():
+            if params.get(name) is not True:
+                continue
+            if value is None or value == "!":
+                logger.warning(f"{name} is enabled without a value -> not written")
+                continue
+            cards.append(self._card(name, value))
+        return cards
+
+    def _scf_cards(self, params: dict[str, bool]) -> list[Card]:
+        """Self-consistency: `N_self` and `P_self` are used by FDMNES only with SCF
+
+        Without SCF, FDMNES still uses `R_self` (one cycle to get the Fermi level)
+        with min(Radius, 3.5) by default: it is written only if different.
+        """
+        if params.get("SCF") is True or params.get("SCF_exc") is True:  #: SCF_exc implies SCF
+            return [
+                *self._enabled(params, "SCF", "SCF_exc"),
+                *self._valued(params, R_self=self.rself, N_self=self.nself, P_self=self.pself),
+            ]
+        if self.rself == min(self.radius, 3.5):
+            return []
+        return self._valued(params, R_self=self.rself)
+
+    def _convolution_cards(self, params: dict[str, bool]) -> list[Card]:
+        """Convolution: all its cards or none (`Conv_out` alone starts the convolution)"""
+        if params.get("Convolution") is not True:
+            return []
+        return [
+            self._card("Convolution"),
+            self._card("Conv_out", f"{self.fileout_prefix}_conv"),
+            *self._valued(params, E_cut=self.ecut),
+            *self._enabled(params, "Dec"),
+            *self._valued(
+                params,
+                Gamma_hole=self.gamma_hole,
+                Ecent=self.ecent,
+                Elarg=self.elarg,
+                Gamma_max=self.gamma_max,
+                Gaussian=self.gaussian,
+                Estart=self.estart,
+            ),
+        ]
+
+    def get_sections(self, comment: str = "", struct_type: str | None = None) -> list[Section]:
+        """Get the active cards of the FDMNES input, grouped in sections"""
+        params = self.params.copy()
+        structure = self.get_structure_cards(struct_type=struct_type)
+        if params.get("Atom_conf") is True:
+            logger.warning("Atom_conf requires the atomic configurations, not supported yet -> not written")
+        title = f"{self._xs.name}: {self.absorber.symbol} ({self.absorber.Z}) {self.edge} edge{comment}"
+        return [
+            Section(
+                cards=[
+                    self._card("Header"),
+                    self._card("Python"),
+                    self._card("Comment", title),
+                    self._card("Filout", self.fileout_prefix),
+                ]
+            ),
+            Section(
+                title="Calculation",
+                cards=[
+                    self._card("Edge", self.edge),
+                    self._card("Range", self.erange),
+                    *self._enabled(params, "Energpho"),
+                    self._card("Radius", f"{self.radius:.2f}"),
+                    *self._enabled(
+                        params,
+                        "Green",
+                        "Quadrupole",
+                        "Polarize",
+                        "TDDFT",
+                        "Memory_save",
+                        "Relativism",
+                        "Spinorbit",
+                        "Density",
+                        "Density_all",
+                        "Hedin",
+                        "SpGr_atom",
+                    ),
+                    *self._valued(params, Vmax=self.vmax),
+                ],
+            ),
+            Section(title="Self-consistency", cards=self._scf_cards(params)),
+            Section(title=f"Structure ({self.struct_type})", cards=structure),
+            Section(title="Convolution", cards=self._convolution_cards(params)),
+        ]
 
     def get_input(
         self,
         comment: str = "",
-        struct_type: str = None,
-        template: str | Path | None = None,
+        struct_type: str | None = None,
+        template: None = None,
     ) -> str:
-        """Get the FDMNES input text"""
-        params = self.params.copy()
-        if template is None:
-            template = self.tmplpath / "fdmnes_xas.tmpl"
-        if isinstance(template, str):
-            template = Path(template)
-        template_text = open(template, "r").read()
+        """Get the FDMNES input text (only the active cards)
 
-        comment = (
-            f"{self.spacer}{self._xs.name}: {self.absorber.symbol} ({self.absorber.Z}) {self.edge} edge"
-            + comment
-        )
-        #: fill the template
-        vers = larixite_version[:]
-        if ".post" in vers:
-            vers = vers.split(".post")[0]
-        conf = {
-            "timestamp": isotime(),
-            "version": vers,
-            "pymatgen_version": pymatgen_version,
-            "comment": comment,
-            "filout": self.spacer + self.fileout_prefix,
-            "edge": f"{self.spacer}{self.edge}",
-            "radius": f"{self.spacer}{self.radius:.2f}",
-            "erange": self.spacer + self.erange,
-            "rself": f"{self.spacer}{self.rself}",
-            "nself": f"{self.spacer}{self.nself}",
-            "pself": f"{self.spacer}{self.pself}",
-            "vmax": f"{self.spacer}{self.vmax}",
-            "struct_type": self.struct_type,
-            "structure": self.get_structure(struct_type=struct_type),
-            "ecut": f"{self.spacer}{self.ecut}",
-            "ecent": f"{self.spacer}{self.ecent}",
-            "elarg": f"{self.spacer}{self.elarg}",
-            "gamma_hole": f"{self.spacer}{self.gamma_hole}",
-            "gamma_max": f"{self.spacer}{self.gamma_max}",
-            "gaussian": f"{self.spacer}{self.gaussian}",
-            "estart": f"{self.spacer}{self.estart}",
-        }
-        for parkey, parval in params.items():
-            conf[parkey] = str(parkey) if parval is True else f"! {parkey}"
-
-        return strict_ascii(template_text.format(**conf))
+        Parameters
+        ----------
+        comment : str
+            text added to the `Comment` card
+        struct_type : str or None
+            type of the structure [None -> `self.struct_type`]
+        template : None
+            removed in 2026.2.0
+        """
+        if template is not None:
+            raise DeprecationError(REMOVED_TEMPLATE)
+        header = [
+            "FDMNES input file generated by larixite",
+            isotime(),
+            f"larixite : {larixite_version.split('.post')[0]}",
+            f"pymatgen : {pymatgen_version}",
+        ]
+        return render_input(header, self.get_sections(comment=comment, struct_type=struct_type))
 
     def write_input(
         self, inputtext: str | None = None, outdir: str | Path | None = None
@@ -632,7 +711,7 @@ class FdmnesXasInput:
 
         """
         if template is None:
-            template = self.tmplpath / "fdmnes_sbatch_esrf.tmpl"
+            template = TEMPLATE_FOLDER / "fdmnes_sbatch_esrf.tmpl"
         if jobdir is None:
             try:
                 jobdir = self._jobs[-1]
@@ -930,7 +1009,7 @@ def struct2fdmnes(
         Dictionary with the FDMNES input
 
     """
-    if len(inp) < 512 and Path(inp).exists():
+    if len(str(inp)) < 512 and Path(inp).exists():
         if filename is None:
             filename = Path(inp).absolute().as_posix()
         inp = read_textfile(inp)

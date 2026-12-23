@@ -17,6 +17,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 ### General
 
     - Python >= 3.11 is now required (was >= 3.9); CI tests run on 3.11 to 3.14
+    - Added `pydantic` as explicit dependency (already installed by `emmet-core`)
     - Added a `pre-commit` configuration (ruff, mypy) and extended the `dev` optional dependencies
 
 ### `fdmnes`
@@ -35,6 +36,8 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Added `absorber_site_only` option (`struct_type="crystal"` only): calculate only the inequivalent site of the absorber atom (`Absorber`) instead of all sites of the absorbing element (`Z_absorber`)
     - Fractional coordinates in the `Crystal` list are wrapped into [0, 1) as FDMNES does
     - `FdmnesXasInput` raises a `ValueError` if `absorber` differs from the absorber of the given `XasStructure`
+    - The input file is not based on a template anymore: only the active cards are written, grouped in sections, without disabled cards and their values. `tmplpath` and `get_input(template=...)` are **removed** (`DeprecationError`); the SLURM template is not affected
+    - Without SCF, `N_self` and `P_self` (no effect) and `R_self` (if equal to the FDMNES default) are not written
     - `examples/fdmnes_xas_workflow.ipynb` rewritten: full workflow, structure modifications and Mn-doped ZnO supercell
 
 ### `struct`
@@ -48,6 +51,9 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 
     - Fix `FdmnesXasInput(optimize=True)` not actually enabling `SCF` in the generated input despite logging "SCF enabled" (regression introduced during the `fdmnes` refactor, caught before release; affects the web app's FDMNES "optimize" option)
     - Fix FDMNES parameters leaking between `FdmnesXasInput` objects: the default parameters were shared (and modified) by all the inputs created without `params`; a `params` dictionary given by the user is now copied too
+    - Fix the values of disabled FDMNES cards left in the input file: FDMNES stopped with an error (e.g. `vmax` set after the creation of the input) or read them as values of another card (e.g. `gaussian` read as `Ecent`)
+    - Fix `Convolution` disabled in FDMNES inputs: the convolution was still performed because `Conv_out` was always written
+    - Fix `struct2fdmnes()` failing when the structure is given as a `Path`
     - Restore `from larixite.fdmnes import logger`, broken by the module split (used in `examples/fdmnes_xas_workflow.ipynb`)
     - Fix `cif2feffinp` docstring referring to a non-existent `cif_sites()` function: it now documents how to list valid `absorber_site` values via `cif_cluster(...).atom_sites` / `.atom_site_labels` or `get_structure(...).show_unique_sites()` (#19)
     - `CIF_Cluster.absorber_sites` now holds 1-based unique-site indexes, consistent with `atom_sites` and the `absorber_site` argument (was 0-based)

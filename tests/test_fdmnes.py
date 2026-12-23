@@ -10,8 +10,11 @@ import yaml
 from larixite import get_amcsd, __version__ as larixite_version
 from larixite.utils import get_logger
 from larixite.struct import get_structure
-from larixite.fdmnes import FdmnesXasInput
+from larixite.fdmnes import FdmnesXasInput, struct2fdmnes
+from larixite.fdmnes.cards import Card, DeprecationError, Section, render_input
 from larixite.fdmnes.input import FDMNES_DEFAULT_PARAMS
+
+from fdmnes_reference import parse_cards
 
 logger = get_logger("larixite.test")
 
@@ -34,7 +37,10 @@ def test_fdmnes():
             sg = get_structure(outfile, abs)
             f = FdmnesXasInput(sg, absorber=abs)
             text = f.get_input()
-            assert len(text) > 700  # TODO: find a better test
+            cards = dict(parse_cards(text))
+            assert cards["Z_absorber"] == [[str(f.absorber.Z)]]
+            assert len(cards["Crystal"]) > 2  #: lattice and atoms
+            assert text.endswith("End\n")
             #: test the inputs writes correctly to disk into a temporary directory
             outdir = f.write_input()
             assert outdir.exists()
@@ -64,6 +70,61 @@ CIF_ZNO = Path(__file__).parent / "structs" / "ZnO_mp-2133.cif"
 def _input_body(fdm):
     """FDMNES input text without the header lines (timestamp and versions)"""
     return fdm.get_input().split("\n")[3:]
+
+
+def test_render_input() -> None:
+    """A value is always below its card, empty sections are not written"""
+    sections = [
+        Section(cards=[Card.of("Radius", 5.0)]),
+        Section(title="Empty"),
+        Section(title="Method", cards=[Card(keyword="Green", comment="multiple scattering")]),
+    ]
+    assert render_input(["header é"], sections).splitlines() == [
+        "! header __",
+        "Radius",
+        "   5.0",
+        "! --- Method",
+        "Green  ! multiple scattering",
+        "End",
+    ]
+
+
+def test_struct2fdmnes_from_path_or_text() -> None:
+    """Same input from a Path, a str path or the text of the CIF file"""
+    inputs = []
+    for inp in (CIF_ZNO, str(CIF_ZNO), CIF_ZNO.read_text()):
+        out = struct2fdmnes(inp, absorber="Zn", filename="ZnO.cif")
+        assert set(out) == {"fdmfile.txt", "ZnO_cif_Zn.inp"}
+        inputs.append(parse_cards(out["ZnO_cif_Zn.inp"]))
+    assert inputs[0] == inputs[1] == inputs[2]
+
+
+def test_template_removed() -> None:
+    f = FdmnesXasInput(CIF_ZNO, absorber="Zn")
+    with pytest.raises(DeprecationError, match="removed in larixite 2026.2.0"):
+        FdmnesXasInput(CIF_ZNO, absorber="Zn", tmplpath="/some/path")  # type: ignore[arg-type]
+    with pytest.raises(DeprecationError, match="removed in larixite 2026.2.0"):
+        f.tmplpath = "/some/path"  # type: ignore[assignment]
+    with pytest.raises(DeprecationError, match="removed in larixite 2026.2.0"):
+        f.get_input(template="my.tmpl")  # type: ignore[arg-type]
+
+
+def test_rself_written_with_scf_exc() -> None:
+    """SCF_exc enables the SCF in FDMNES, where the default R_self is the full radius"""
+    f = FdmnesXasInput(CIF_ZNO, absorber="Zn", params={**FDMNES_DEFAULT_PARAMS, "SCF_exc": True})
+    cards = dict(parse_cards(f.get_input()))
+    assert "SCF" not in cards
+    assert cards["R_self"] == [["3.5"]]
+    assert "N_self" in cards
+
+
+def test_enabled_card_without_value_not_written() -> None:
+    f = FdmnesXasInput(CIF_ZNO, absorber="Zn")
+    f.params["Vmax"] = True
+    f.params["E_cut"] = True
+    cards = dict(parse_cards(f.get_input()))
+    assert "Vmax" not in cards
+    assert "E_cut" not in cards
 
 
 def test_params_not_shared_between_inputs() -> None:
