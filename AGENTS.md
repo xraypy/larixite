@@ -7,6 +7,30 @@ for submitting FDMNES jobs to SLURM. It is a Python library (>= 3.11): use it di
 Read [AI_POLICY.md](AI_POLICY.md) before contributing: a human must understand, check and submit every change, the use of
 AI must be disclosed in the pull request, and an agent must not open pull requests or write to the developers on its own.
 
+## Workflow with the developer
+
+This is the proposed protocol to develop larixite with a generative AI agent. The developer decides, and the agent does not
+go to the next step without their approval:
+
+1. The developer and the agent discuss the design. The agent is free to propose alternative approaches, in particular to
+   improve the performance (speed, efficiency, etc.). It does not write code yet.
+2. The developer approves the final design.
+3. They discuss the roadmap: the implementation steps, and how to test each one.
+4. The developer approves the roadmap.
+5. The agent writes the code of one step only, and runs the automatic tests.
+6. The developer checks the code and runs manual tests, on real data and real workflows.
+7. If something is not right, they repeat the steps above as needed, from the design if it has to change.
+8. When the developer is satisfied, the step is committed. The agent never commits before.
+9. They move to the next step of the roadmap, from point 5.
+10. Before the pull request, the whole code is reviewed at least by the agent in a fresh session, which does not know the
+    previous discussion. A review by a different model, by another developer, or by both is recommended, if available.
+
+Alternative approaches and optimizations are proposed only during the design (point 1), not during the implementation: the
+agent implements what was approved. If the approved design does not work, the agent stops and explains why (point 7).
+
+A developer who prefers another way of working can follow it, but must describe it in detail in the AI disclosure of the
+pull request.
+
 ## Where things are
 
 | Path | Content |

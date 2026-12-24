@@ -54,6 +54,13 @@ autonomously is not permitted. A human must check any generated code and submit
 a pull request according to the [Responsibility](#responsibility) section
 above.
 
+We propose a [workflow for developing with an AI agent](AGENTS.md#workflow-with-the-developer),
+where the developer approves the design and the roadmap, then checks and tests
+each step before it is committed. Before the pull request, the code is reviewed
+at least in a fresh session of the agent, and preferably by a different model or
+another developer. Contributors who do not agree with this
+workflow must disclose in detail the one they followed in the pull request.
+
 ## Other Resources
 
 While these do not formally form part of Larixite's AI policy, the following

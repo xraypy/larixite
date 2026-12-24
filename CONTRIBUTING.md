@@ -90,6 +90,11 @@ AI tools are allowed under the conditions of the [AI policy](AI_POLICY.md). In s
 you submit and must be able to explain it, you must disclose the use of AI, and you must write to the developers
 yourself.
 
+If you work with an AI agent, we propose to follow the [workflow described in AGENTS.md](AGENTS.md#workflow-with-the-developer):
+you approve the design and the roadmap before any code is written, then you check and test each step before it is
+committed. Before the pull request, have the code reviewed at least in a fresh session of the agent, better by a different
+model or another developer. If you work in another way, describe your workflow in detail in the AI disclosure of the pull request.
+
 ## License
 
 larixite is released under the [MIT license](LICENSE), and your contributions will be released under the same license.
