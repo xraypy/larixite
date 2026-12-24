@@ -141,8 +141,8 @@ def get_structure(
         )
 
     if not structout.struct.is_ordered:
-        logger.warning(
-            f"[{structout.name}] contains partially occupied sites that are not fully supported yet"
+        logger.info(
+            f"[{structout.name}] contains partially occupied sites (in a cluster: filled randomly, see `XasStructure.build_cluster()`)"
         )
     return structout
 
@@ -229,8 +229,8 @@ def get_structure_from_text(
         raise ValueError(f"unknown structure format '{format}'")
 
     if not structout.struct.is_ordered:
-        logger.warning(
-            f"[{structout.name}] contains partially occupied sites that are not fully supported yet"
+        logger.info(
+            f"[{structout.name}] contains partially occupied sites (in a cluster: filled randomly, see `XasStructure.build_cluster()`)"
         )
     return structout
 
@@ -304,8 +304,8 @@ def get_structure_from_pmg(
     else:
         raise TypeError(f"expected a pymatgen Structure or Molecule, got {type(obj)}")
     if not structout.struct.is_ordered:
-        logger.warning(
-            f"[{structout.name}] contains partially occupied sites that are not fully supported yet"
+        logger.info(
+            f"[{structout.name}] contains partially occupied sites (in a cluster: filled randomly, see `XasStructure.build_cluster()`)"
         )
     return structout
 

@@ -6,6 +6,7 @@ Atomic structure with an absorber element
 ==========================================
 """
 
+import math
 import numpy as np
 from copy import deepcopy
 from pathlib import Path
@@ -20,8 +21,9 @@ from larixite.utils import fcompact, get_logger, pprint
 
 TOIMPLEMENT = "To implement as subclass, depending on the input structure file format"
 ABSORBER_TAG = "larixite_absorber"  #: site property (True on one site) identifying the absorber atom
+OCCUPANCY_TOL = 0.005  #: a site is full if its total occupancy is within this value of 1 (e.g. 3 x 0.333)
+MIN_DISTANCE = 0.6  #: atoms of a cluster closer than this (Angstrom) cannot be real
 logger = get_logger("larixite.struct")
-rng = Random()
 
 
 def site_has_element(site: Site, symbol: str) -> bool:
@@ -60,6 +62,40 @@ def site_elements(site: Site) -> list[SiteElement]:
         elem.species.append(str(sp))
         elem.occupancies.append(float(site.species[sp]))
     return sorted(found.values(), key=lambda elem: -round(elem.occupancy, 6))
+
+
+def site_fractions(site: Site) -> dict[str | None, float]:
+    """Fraction of a site occupied by each element, the total is 1
+
+    None is the vacancy, last and only if the site is partially empty (more than
+    `OCCUPANCY_TOL`). The oxidation states of an element are summed.
+    """
+    fractions: dict[str | None, float] = {
+        elem.symbol: elem.occupancy for elem in sorted(site_elements(site), key=lambda elem: elem.z)
+    }
+    total = sum(fractions.values())
+    if total < 1 - OCCUPANCY_TOL:
+        fractions[None] = 1 - total
+        return fractions
+    return {symbol: occ / total for symbol, occ in fractions.items()}
+
+
+def draw_species(fractions: dict[str | None, float], nsites: int, rng: Random) -> list[str | None]:
+    """Fill `nsites` equivalent sites with the given fractions, in random order
+
+    The number of each species is `nsites * fraction`, or one of the two closest
+    integers, with the probability that gives the exact average (systematic sampling).
+    """
+    drawn: list[str | None] = []
+    offset = rng.random()
+    cumulative = 0.0
+    for symbol, fraction in fractions.items():
+        cumulative += fraction
+        #: points `offset`, `offset + 1`, ... below the cumulative number (rounded: 10 x 0.5 is 5)
+        upto = math.ceil(round(nsites * cumulative, 6) - offset)
+        drawn += [symbol] * (min(upto, nsites) - len(drawn))
+    rng.shuffle(drawn)
+    return drawn
 
 
 def _index_ranges(indexes: list[int], maxlen: int = 40) -> str:
@@ -157,6 +193,7 @@ class XasStructure:
     struct_type: str = Literal["crystal", "molecule"]  #: type of the structure
     frame: int = 0  #: index of the frame in the source file (multi-frame files)
     modifications: list[str] = field(default_factory=list)  #: notes on the changes applied to the source structure (see `modify()`)
+    seed: int = 0  #: seed of the random filling of the partially occupied sites (see `build_cluster()`)
 
     def __post_init__(self):
         valid = self._tagged_absorbers()
@@ -551,61 +588,102 @@ class XasStructure:
             logger.error(errmsg)
             raise AttributeError(errmsg)
 
-    def build_cluster(self, radius: Union[float, None] = None):
-        """Build a cluster around the absorber as pymatgen Molecule"""
+    @property
+    def has_partial_occupancy(self) -> bool:
+        """True if some sites are shared by several elements or partially empty
+
+        Several oxidation states of one element (e.g. Fe2+ and Fe3+) filling a site are
+        not a partial occupancy.
+        """
+        return any(len(site_fractions(site)) > 1 for site in self.struct)
+
+    def _draw_symbols(self, sphere: list[tuple[int, np.ndarray]], seed: int) -> list[str | None]:
+        """Element on each atom of the cluster (None = vacancy), see `build_cluster()`
+
+        `sphere`: index in `self.struct` and coordinates relative to the absorber
+        """
+        symbols: list[str | None] = []
+        groups: dict[tuple[int, str], list[int]] = {}
+        for i, (istruct, _) in enumerate(sphere):
+            site = self.struct[istruct]
+            fractions = site_fractions(site)
+            symbols.append(next(iter(fractions)))
+            if len(fractions) > 1:
+                key = (self.unique_map.get(site_label(site), 0), site.species_string)
+                groups.setdefault(key, []).append(i)
+        rng = Random(seed)
+        for key in sorted(groups):
+            #: order independent of the one in which pymatgen gives the neighbours
+            members = sorted(
+                groups[key],
+                key=lambda i: (round(float(np.linalg.norm(sphere[i][1])), 3), *np.round(sphere[i][1], 3).tolist()),
+            )
+            drawn = draw_species(site_fractions(self.struct[sphere[members[0]][0]]), len(members), rng)
+            for i, symbol in zip(members, drawn):
+                symbols[i] = symbol
+            counts = ", ".join(f"{drawn.count(sp)} {sp or 'empty'}" for sp in dict.fromkeys(drawn))
+            logger.debug(f"[{self.label}] {len(members)} sites {key[1]} (seed={seed}): {counts}")
+        return symbols
+
+    def build_cluster(self, radius: float | None = None, seed: int | None = None) -> Molecule:
+        """Build a cluster around the absorber as pymatgen Molecule
+
+        The partially occupied sites are filled randomly, with the average composition
+        of the crystal: the number of atoms of each element is fixed for all the
+        equivalent sites in the cluster (e.g. 10 sites at 50% -> 5 + 5) and only their
+        positions are random. A vacancy is treated as an element, without writing the
+        atom. If the number is not an integer (e.g. 3.72), one of the two closest is
+        drawn (3 or 4), so that the average over many seeds is exact. The absorber is
+        always present and not counted.
+
+        Parameters
+        ----------
+        radius : float or None
+            radius of the cluster in Angstrom [None -> `cluster_size`]
+        seed : int or None
+            seed of the random positions [None -> `self.seed`]. The same structure,
+            absorber, radius and seed give the same cluster.
+        """
         if radius is None:
             radius = self.cluster_size
+        if seed is None:
+            seed = self.seed
 
-        csize2 = radius**2
-
-        cluster = {}
-        site_atoms = {}  # map xtal site with list of atoms occupying that site
-        site_tags = {}
-
-        for i, site in enumerate(self.struct.sites):
-            label = site_label(site)
-            s_unique = self.unique_map.get(label, 0)
-            site_species = [e.symbol for e in site.species]
-            #: handle partial occupancy
-            if len(site_species) > 1:
-                s_els = [s.symbol for s in site.species.keys()]
-
-                s_wts = [s for s in site.species.values()]
-                site_atoms[i] = rng.choices(s_els, weights=s_wts, k=1000)
-                site_tags[i] = f"({site.species_string:s})_{s_unique:d}"
-            else:
-                site_atoms[i] = [site_species[0]] * 1000
-                site_tags[i] = f"{site.species_string:s}_{s_unique:d}"
-
-        # atom0 = self.struct[a_index]
         atom0 = self.absorber_site
-        sphere = self.struct.get_neighbors(atom0, radius)
+        sphere: list[tuple[int, np.ndarray]] = []
+        for neighbor in self.struct.get_neighbors(atom0, radius):
+            coords = neighbor.coords - atom0.coords
+            if coords @ coords < radius**2:
+                sphere.append((neighbor.index, coords))
 
-        cluster["symbols"] = [self.absorber.symbol]
-        cluster["coords"] = [np.array([0, 0, 0])]
-        site0_species = [e.symbol for e in atom0.species]
-        if len(site0_species) > 1:
-            cluster["tags"] = [f"({atom0.species_string})_{self.absorber_idx:d}"]
-        else:
-            cluster["tags"] = [f"{atom0.species_string}_{self.absorber_idx:d}"]
+        #: absorber at the origin
+        name0 = atom0.species_string
+        symbols = [self.absorber.symbol]
+        positions = [np.zeros(3)]
+        tags = [f"({name0})_{self.absorber_idx:d}" if len(atom0.species) > 1 else f"{name0}_{self.absorber_idx:d}"]
+        for (istruct, coords), symbol in zip(sphere, self._draw_symbols(sphere, seed)):
+            if symbol is None:
+                continue
+            site = self.struct[istruct]
+            name, iunique = site.species_string, self.unique_map.get(site_label(site), 0)
+            symbols.append(symbol)
+            positions.append(coords)
+            tags.append(f"({name})_{iunique:d}" if len(site.species) > 1 else f"{name}_{iunique:d}")
 
-        for i, site_dist in enumerate(sphere):
-            s_index = site_dist[0].index
-            site_symbol = site_atoms[s_index].pop()
-
-            coords = site_dist[0].coords - atom0.coords
-            if (coords[0] ** 2 + coords[1] ** 2 + coords[2] ** 2) < csize2:
-                cluster["tags"].append(site_tags[s_index])
-                cluster["symbols"].append(site_symbol)
-                cluster["coords"].append(coords)
-
-        ntags = len(cluster["symbols"])
-        return Molecule(
-            cluster["symbols"],
-            cluster["coords"],
-            labels=cluster["tags"],
-            site_properties={ABSORBER_TAG: [True] + [False] * (ntags - 1)},
+        mol = Molecule(
+            symbols,
+            positions,
+            labels=tags,
+            site_properties={ABSORBER_TAG: [True] + [False] * (len(symbols) - 1)},
         )
+        if len(mol) > 1 and self.has_partial_occupancy:
+            closest = float(np.min(mol.distance_matrix[np.triu_indices(len(mol), k=1)]))
+            if closest < MIN_DISTANCE:
+                logger.warning(
+                    f"[{self.label}] atoms at {closest:.2f} A in the cluster: alternative positions "
+                    "of the same atom (split sites) are filled independently -> check the structure"
+                )
+        return mol
 
     def show_unique_sites(self):
         """Show a tabular print for self.unique_sites

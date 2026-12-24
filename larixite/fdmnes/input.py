@@ -199,6 +199,26 @@ class WrittenAtom(BaseModel):
     weight: float  #: number of equivalent atoms in the cell, times the occupancy
 
 
+class StoredCluster(BaseModel):
+    """Cluster restored from a job, with what it was built from"""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    cluster: Molecule
+    struct: Structure | Molecule
+    absorber: Element
+    absorber_idx: int
+    cluster_size: float
+    seed: int
+
+    def is_valid(self, xs: XasStructure) -> bool:
+        """False if the structure, absorber, radius or seed were changed"""
+        return (
+            (self.absorber, self.absorber_idx, self.cluster_size, self.seed)
+            == (xs.absorber, xs.absorber_idx, xs.cluster_size, xs.seed)
+        ) and structs_equal(self.struct, xs.struct)
+
+
 class FdmnesXasInput(FdmnesParams):
     """Input generator for a XAS calculation with FDMNES
 
@@ -225,6 +245,7 @@ class FdmnesXasInput(FdmnesParams):
     )
     edge: str = Field("K", description="absorption edge")
     struct_type: str = Field("crystal", description="crystal, cif or molecule")
+    seed: int = Field(0, ge=0, description="molecule: seed of the random filling of the partially occupied sites")
     frame: int = Field(0, frozen=True, description="index of the frame in the structural file")
     optimize: bool = Field(False, description="choose the parameters left at None")
     fileout_prefix: str = Field("job", description="name of the job")
@@ -238,6 +259,7 @@ class FdmnesXasInput(FdmnesParams):
     _modified_cache: bool | None = PrivateAttr(default=None)
     #: structure restored from a job not modified, compared if the source file is missing
     _restored: Structure | Molecule | None = PrivateAttr(default=None)
+    _stored_cluster: StoredCluster | None = PrivateAttr(default=None)  #: from the restored job
     _source_sha256: str | None = PrivateAttr(default=None)  #: from the provenance of the restored job
     _abs_iunique: bool = PrivateAttr(default=False)  #: absorber chosen by inequivalent site
     _auto_edge: bool = PrivateAttr(default=True)  #: edge chosen from the absorber
@@ -280,6 +302,7 @@ class FdmnesXasInput(FdmnesParams):
         self._auto_edge = edge is None
         xs.struct_type = self.struct_type
         xs.radius = self.radius
+        xs.seed = self.seed
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Check the value and keep the structure in sync"""
@@ -307,7 +330,7 @@ class FdmnesXasInput(FdmnesParams):
             super().__setattr__(name, value)
         except ValidationError as err:
             raise ValueError(first_error(err)) from None
-        if name in ("radius", "struct_type"):
+        if name in ("radius", "seed", "struct_type"):
             setattr(self._xs, name, getattr(self, name))
 
     @property
@@ -451,6 +474,20 @@ class FdmnesXasInput(FdmnesParams):
             return f"{self.fileout_prefix}_struct.cif"
         return Path(self._xs.filepath).name
 
+    def _get_cluster(self) -> Molecule:
+        """Cluster of struct_type "molecule": the one stored in the restored job, if still valid"""
+        self._xs.radius = self.radius  #: the structure may be shared with other inputs
+        self._xs.seed = self.seed
+        if self._stored_cluster is not None and self._stored_cluster.is_valid(self._xs):
+            return self._stored_cluster.cluster
+        return self._xs.cluster
+
+    def _cluster_filename(self) -> str | None:
+        """File of the cluster used, only if it was filled randomly (partially occupied sites)"""
+        if "mol" in self.struct_type.lower() and self._xs.has_partial_occupancy:
+            return f"{self.fileout_prefix}_cluster.json"
+        return None
+
     def _structure_record(self) -> dict:
         """Record of the structure used, stored in the `structure` key of the params YAML"""
         modified = self._is_modified()
@@ -527,7 +564,7 @@ class FdmnesXasInput(FdmnesParams):
 
         FDMNES supports various structure types:
             - Crystal  -> Implemented (default)
-            - Molecule -> TODO
+            - Molecule -> Implemented (cluster around the absorber, see `XasStructure.build_cluster()`)
             - Cif_file -> Implemented
             - Film  -> Not implemented yet
             - Surface  -> Not implemented yet
@@ -596,9 +633,8 @@ class FdmnesXasInput(FdmnesParams):
             ]
         if "mol" in struct_type.lower():
             #: build the cluster and map by distance from absorber at (0,0,0)
-            self._xs.radius = self.radius  #: the structure may be shared with other inputs
-            mol = self._xs.cluster
-            map_mol_by_dist = [(0, 0)]
+            mol = self._get_cluster()
+            map_mol_by_dist: list[tuple[int, float]] = [(0, 0.0)]
             for i, site in enumerate(mol[1:]):
                 isite = i + 1
                 dist = mol.get_distance(0, isite)
@@ -606,8 +642,6 @@ class FdmnesXasInput(FdmnesParams):
             atoms = [f"{self.spacer}1.0 1.0 1.0 90.0 90.0 90.0"]
             for i, dist in sorted(map_mol_by_dist, key=lambda x: x[1]):
                 site = mol[i]
-                if not len(site.species) == 1:
-                    raise NotImplementedError("TODO: partial site occupancy")
                 el = site.species.elements[0]
                 atoms.append(
                     f"{el.Z:>3d} {site.x:15.10f} {site.y:15.10f} {site.z:15.10f} ! {site.label:>6s} {dist:10.5f}"
@@ -1006,6 +1040,8 @@ class FdmnesXasInput(FdmnesParams):
         - `fdmfile.txt`: FDMNES file list
         - `{fileout_prefix}_struct.json`: the structure used (pymatgen JSON), from
           which `from_yaml()` restores it (see `dump_params()`)
+        - struct_type "molecule" with partially occupied sites only,
+          `{fileout_prefix}_cluster.json`: the cluster used (pymatgen JSON)
         - struct_type "cif" only, the CIF file read by FDMNES: the source file
           (copied) if the structure is not modified, otherwise
           `{fileout_prefix}_struct.cif` (written from the modified structure)
@@ -1171,6 +1207,8 @@ class FdmnesXasInput(FdmnesParams):
         The structure in use is dumped next to the YAML file as pymatgen JSON
         (`{fileout_prefix}_struct.json`), recorded in the `structure` key with the
         absorber site and the modifications (see `XasStructure.modify()`).
+        For struct_type "molecule" with partially occupied sites, the cluster used is
+        dumped too (`{fileout_prefix}_cluster.json`, key `cluster_json`).
 
         `structpath` is relative to the directory of the YAML file, or only the file
         name if the source file is outside the project (see `relative_source()`).
@@ -1218,6 +1256,11 @@ class FdmnesXasInput(FdmnesParams):
         jsonpath = yamlpath.parent / record["json"]
         jsonpath.write_text(self._xs.struct.to(fmt="json"))
         logger.info(f"written {jsonpath.name}")
+        cluster_name = self._cluster_filename()
+        if cluster_name is not None:
+            record["cluster_json"] = cluster_name
+            (yamlpath.parent / cluster_name).write_text(self._get_cluster().to_json())
+            logger.info(f"written {cluster_name}")
 
         with open(yamlpath, "w") as fp:
             yaml.dump(params_dict, fp, Dumper=_ParamsDumper, default_flow_style=None, sort_keys=False)
@@ -1237,7 +1280,8 @@ class FdmnesXasInput(FdmnesParams):
         file), `structure_json`, `structure_json_sha256` (the structure
         used, see `dump_params()`; None if not written yet), `absorber_idx`,
         `modified` (structure differs from the source file), `modifications`,
-        `code`, `code_version` (None if unknown), `larixite_version`.
+        `code`, `code_version` (None if unknown), `larixite_version`. Only for a
+        cluster with partially occupied sites: `cluster_json`, `cluster_json_sha256`.
 
         Parameters
         ----------
@@ -1279,6 +1323,11 @@ class FdmnesXasInput(FdmnesParams):
             "code_version": None,
             "larixite_version": larixite_version,
         }
+        cluster_name = self._cluster_filename()
+        if cluster_name is not None:
+            path = jobdir / cluster_name
+            prov["cluster_json"] = cluster_name
+            prov["cluster_json_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
         provpath = jobdir / "provenance.yaml"
         with open(provpath, "w") as fp:
             yaml.safe_dump(prov, fp, default_flow_style=False, sort_keys=False)
@@ -1291,7 +1340,9 @@ class FdmnesXasInput(FdmnesParams):
 
         The structure is restored from the pymatgen JSON written next to the YAML
         file (`structure` key, see `dump_params()`), with its absorber site and
-        modifications; the source file (`structpath`) is not read. Files written by
+        modifications; the source file (`structpath`) is not read. The cluster of
+        partially occupied sites is also the stored one, built again only if the
+        structure, absorber, radius or seed are changed. Files written by
         older versions (no `structure` key) fall back to reading `structpath`.
 
         For a job directory (the `.inp` file is next to the YAML file), `outdir` is the
@@ -1356,6 +1407,19 @@ class FdmnesXasInput(FdmnesParams):
         inp = cls(xs, **kwargs)
         if not record.get("modified", True):
             inp._restored = obj.copy()
+        if record.get("cluster_json"):
+            clusterpath = jobdir / record["cluster_json"]
+            if clusterpath.is_file():
+                inp._stored_cluster = StoredCluster(
+                    cluster=Molecule.from_str(clusterpath.read_text(), fmt="json"),
+                    struct=obj.copy(),
+                    absorber=xs.absorber,
+                    absorber_idx=xs.absorber_idx,
+                    cluster_size=xs.cluster_size,
+                    seed=xs.seed,
+                )
+            else:
+                logger.warning(f"{clusterpath.name} not found -> cluster built again with seed={inp.seed}")
         provpath = jobdir / "provenance.yaml"
         if provpath.is_file():
             prov = yaml.safe_load(provpath.read_text()) or {}
