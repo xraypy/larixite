@@ -62,6 +62,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 ### Bug fixes
 
     - Fix `FdmnesXasInput(optimize=True)` not actually enabling `SCF` in the generated input despite logging "SCF enabled" (regression introduced during the `fdmnes` refactor, caught before release; affects the web app's FDMNES "optimize" option)
+    - Fix `get_amcsd()` failing at each call after a bad download of the AMCSD database: the downloaded file is checked before it is stored, otherwise the next source is tried, then the database shipped with larixite is used. An invalid file already stored is replaced (kept as `amcsd_cif2.db.invalid`)
     - Fix FDMNES parameters leaking between `FdmnesXasInput` objects: the default parameters were shared (and modified) by all the inputs created without `params`
     - Fix the values of disabled FDMNES cards left in the input file: FDMNES stopped with an error (e.g. `vmax` set after the creation of the input) or read them as values of another card (e.g. `gaussian` read as `Ecent`)
     - Fix `Convolution` disabled in FDMNES inputs: the convolution was still performed because `Conv_out` was always written
