@@ -30,6 +30,7 @@ dependencies = [
     "pydantic>=2",
     "spglib>=2.5",
     "py3Dmol",
+    "ipython",
 ]
 
 license = "MIT"

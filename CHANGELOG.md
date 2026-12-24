@@ -18,6 +18,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 
     - Python >= 3.11 is now required (was >= 3.9); CI tests run on 3.11 to 3.14
     - Added `pydantic` as explicit dependency (already installed by `emmet-core`)
+    - Added `ipython` as explicit dependency: `py3Dmol` needs it for the 3D visualization
     - Added a `pre-commit` configuration (ruff, mypy) and extended the `dev` optional dependencies
 
 ### `fdmnes`
