@@ -1,6 +1,9 @@
 """Tests for larixite Flask webapp."""
 
+import io
+import re
 import tempfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -152,16 +155,66 @@ class TestCiffile:
         assert "O" in data
 
 
+def _zip_texts(rv) -> dict[str, str]:
+    """Content of the files of a downloaded zip"""
+    assert rv.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(rv.data)) as zf:
+        return {name: zf.read(name).decode() for name in zf.namelist()}
+
+
+def _cards(text: str) -> list[str]:
+    """Lines of a FDMNES input, without the header comments (date)"""
+    return [line for line in text.splitlines() if not line.startswith("!")]
+
+
 class TestZipfile:
     def test_feff_zip(self, client):
+        """uploaded CIF: the id is the file name, not a number"""
         _upload(client, ZNO_TEXT)
-        rv = client.get("/zipfile/test.cif/Zn/K/7.0/0/feff/0/0/test_zoom")
-        assert rv.status_code in (200, 500)
+        files = _zip_texts(client.get("/zipfile/test.cif/Zn/K/7.0/0/feff/0/0/test_zoom"))
+        assert files["test.cif"].strip() == ZNO_TEXT.strip()
+        inputs = [text for name, text in files.items() if name.endswith(".inp")]
+        assert inputs and all("POTENTIALS" in text for text in inputs)
 
-    def test_fdmnes_zip(self, client):
+    @pytest.mark.parametrize("optimize", ["0", "1"])
+    @pytest.mark.parametrize("green", ["0", "1", "None"])
+    def test_fdmnes_zip(self, client, optimize, green):
+        """same calculation in the zip and in the page"""
         _upload(client, ZNO_TEXT)
-        rv = client.get("/zipfile/test.cif/Zn/K/7.0/0/fdmnes/0/1/test_zoom")
-        assert rv.status_code in (200, 500)
+        options = f"fdmnes/{optimize}/{green}"
+        files = _zip_texts(client.get(f"/zipfile/test.cif/Zn/K/7.0/0/{options}/test_zoom"))
+        name = files["fdmfile.txt"].split()[1]
+        assert ("Green" in _cards(files[name])) is (green == "1")
+        shown = client.get(f"/output/test.cif/Zn/1/K/7.0/0/{options}/job.inp").get_data(as_text=True)
+
+        def body(text: str) -> list[str]:
+            return [line for line in _cards(text) if "test" not in line]  #: file names
+
+        assert body(files[name]) == body(shown)
+
+
+    @pytest.mark.parametrize("form", ["feff", "fdmnes"])
+    def test_zip_link_of_uploaded_file(self, client, form):
+        """the page has the link to the zip, with the uploaded CIF and the inputs shown"""
+        _upload(client, ZNO_TEXT)
+        data = {form: "1", "absorbing_atom": "Zn", "edge": "K", "cluster_size": "7.0"}
+        page = client.post("/cifs/test.cif", data=data).get_data(as_text=True)
+        links = re.findall(r'href="(/zipfile/[^"]+)"', page)
+        assert len(links) == 1 and links[0].endswith(f"/test_{form}.zip")
+        files = _zip_texts(client.get(links[0]))
+        assert "test.cif" in files
+        assert all(name in page for name in files if name != "test.cif")
+
+    def test_fdmfile_of_uploaded_file(self, client):
+        """fdmfile.txt gives the name of the input shown in the page"""
+        _upload(client, ZNO_TEXT)
+        data = {"fdmnes": "1", "absorbing_atom": "Zn", "edge": "K", "cluster_size": "7.0"}
+        page = client.post("/cifs/test.cif", data=data).get_data(as_text=True)
+        links = {url.split("/")[-1]: url for url in re.findall(r'href="(/output/[^"]+)"', page)}
+        name = client.get(links["fdmfile.txt"]).get_data(as_text=True).split()[1]
+        assert set(links) == {"fdmfile.txt", name}
+        text = client.get(links[name]).get_data(as_text=True)
+        assert f"Filout\n   {name.removesuffix('.inp')}\n" in text
 
 
 class TestUploadCifFile:

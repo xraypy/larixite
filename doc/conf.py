@@ -10,8 +10,9 @@
 # All configuration values have a default; values that are commented out
 # serve to show the default.
 
-import sys, os
+import re
 from datetime import date
+from pathlib import Path
 
 # If extensions (or modules to document with autodoc) are in another directory,
 # add these directories to sys.path here. If the directory is relative to the
@@ -25,7 +26,14 @@ from datetime import date
 extensions = ['sphinx.ext.autodoc',
               'sphinx.ext.todo',
               'sphinx.ext.coverage',
-              'sphinx.ext.mathjax', 'sphinx.ext.intersphinx']
+              'sphinx.ext.mathjax', 'sphinx.ext.intersphinx',
+              'myst_parser']
+
+# Markdown pages
+myst_enable_extensions = ['deflist']
+myst_heading_anchors = 3
+# the sections of README.md included in a page can start from the third level
+suppress_warnings = ['myst.header']
 
 intersphinx_mapping = {'py': ('https://docs.python.org/3/', None)}
 
@@ -33,7 +41,7 @@ intersphinx_mapping = {'py': ('https://docs.python.org/3/', None)}
 templates_path = ['_templates']
 
 # The suffix of source filenames.
-source_suffix = '.rst'
+source_suffix = {'.rst': 'restructuredtext', '.md': 'markdown'}
 
 # The encoding of source files.
 #source_encoding = 'utf-8'
@@ -70,7 +78,7 @@ release = larixite.__version__.split('+', 1)[0]
 
 # List of directories, relative to source directory, that shouldn't be searched
 # for source files.
-exclude_trees = ['_build']
+exclude_patterns = ['_build']
 
 # The reST default role (used for this markup: `text`) to use for all documents.
 #default_role = None
@@ -140,7 +148,8 @@ html_static_path = ['_static']
 # html_use_smartypants = False # True
 
 # Custom sidebar templates, maps document names to template names.
-html_sidebars = {'index': ['indexsidebar.html','searchbox.html']}
+html_sidebars = {'index': ['indexsidebar.html', 'searchbox.html'],
+                 '**': ['globaltoc.html', 'localtoc.html', 'searchbox.html']}
 
 # Additional templates that should be rendered to pages, maps page names to
 # template names.
@@ -200,3 +209,41 @@ latex_documents = [
 
 # If false, no module index is generated.
 #latex_use_modindex = True
+
+# -- Pages read from the files of the repository -------------------------------
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+REPO_URL = 'https://github.com/xraypy/larixite/blob/main'
+
+# page of the documentation: file in the repository
+REPO_PAGES = {'developer/contributing': 'CONTRIBUTING.md',
+              'developer/ai_policy': 'AI_POLICY.md',
+              'developer/changelog': 'CHANGELOG.md',
+              'developer/fdmnes_inputs': 'larixite/fdmnes/FDMNES_INPUTS.md'}
+
+
+def read_repo_page(app, docname, source):
+    """Read the page from the repository
+
+    Its relative links point to the pages of the documentation, or to GitHub for the other files.
+    """
+    if docname not in REPO_PAGES:
+        return
+    path = REPO_DIR / REPO_PAGES[docname]
+    pages = {REPO_DIR / name: page for page, name in REPO_PAGES.items()}
+
+    def new_link(match):
+        target = (path.parent / match[1]).resolve()
+        if target in pages:
+            return f'](/{pages[target]}.md)'
+        return f']({REPO_URL}/{target.relative_to(REPO_DIR).as_posix()})'
+
+    text = re.sub(r'\]\((?![a-z]+:|#)([^)\s]+)\)', new_link, path.read_text(encoding='utf-8'))
+    if path.name == 'CHANGELOG.md':  # its lists are indented, Markdown would show them as code
+        text = re.sub(r'^ {4}(?=- )', '', text, flags=re.MULTILINE)
+    source[0] = text
+    app.env.note_dependency(str(path))
+
+
+def setup(app):
+    app.connect('source-read', read_repo_page)

@@ -1,0 +1,2 @@
+# The environments are created in this directory, not in the one of the project
+detached-environments = "~/.local/pixi"

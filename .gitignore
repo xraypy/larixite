@@ -45,6 +45,11 @@ cover/
 
 # Sphinx documentation
 docs/_build/
+doc/_build/
 
 # Jupyter Notebook
 .ipynb_checkpoints
+
+# pixi (detached environments, only the configuration is stored)
+.pixi/*
+!.pixi/config.toml
