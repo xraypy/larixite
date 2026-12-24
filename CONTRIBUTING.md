@@ -26,12 +26,14 @@ Start working on the code once the solution is agreed in the issue.
    git switch -c fix-cif-occupancy upstream/main
    ```
 
-3. Install larixite with the development tools, in its own Python environment (Python >= 3.11):
+3. Install larixite with the development tools. With [pixi](https://pixi.sh), the `dev` environment contains everything:
 
    ```bash
-   pip install -e ".[dev,web]"
+   pixi shell -e dev
    pre-commit install
    ```
+
+   Without pixi, in your own Python environment (Python >= 3.11): `pip install -e ".[dev,web]"`.
 
 4. Make your changes, with their tests.
 
@@ -55,6 +57,9 @@ Run the tests and the checks before opening the pull request:
 python -m pytest -n auto
 pre-commit run --files <the files you changed>
 ```
+
+With pixi, `pixi run test`, `pixi run lint` and `pixi run typecheck` do the same without activating the environment. If
+you change the dependencies in `pyproject.toml`, run `pixi lock` and commit `pixi.lock` too.
 
 `ruff` and `mypy` still report errors in the older code. Do not add new ones, and leave the others out of your changes.
 

@@ -29,6 +29,19 @@ Download and unpack this code and install with
 
     > pip install .
 
+### with pixi
+
+[Pixi](https://pixi.sh) creates a complete environment, with larixite, its web
+application and JupyterLab. Download this code with git and, in its directory:
+
+    > pixi run lab      # JupyterLab, with the example notebooks
+    > pixi run web      # the web application
+    > pixi shell        # a shell with larixite, to use it as a library
+
+The first command installs the environment. It is stored in
+`~/.local/pixi`, not in the directory of larixite. To develop larixite, use the `dev`
+environment, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 
 ## Status
 

@@ -1,0 +1,53 @@
+# Pixi workspace of larixite, see https://pixi.sh
+#
+# Environments:
+#   default  to use larixite: the library, the web application and JupyterLab
+#   dev      to develop larixite: the default one + tests, ruff, mypy, build, sphinx
+#
+# Usage:
+#   pixi run lab          JupyterLab, with the example notebooks
+#   pixi run web          the web application, on http://127.0.0.1:11564
+#   pixi shell            activate the default environment
+#   pixi shell -e dev     activate the development environment
+#   pixi run test         run the tests (`pixi task list` gives all the tasks)
+#
+# The environments are detached: they are in ~/.local/pixi, see .pixi/config.toml.
+# The dependencies of larixite are those of pyproject.toml, they are not repeated here.
+
+[workspace]
+name = "larixite271"  #: version 2027.1
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64", "win-64"]
+requires-pixi = ">=0.85"
+
+# ---------------------------------------------------------------------------------------
+# both environments
+# ---------------------------------------------------------------------------------------
+[dependencies]
+python = "3.13.*"
+git = "*"  #: version of larixite (setuptools_scm)
+jupyterlab = ">=4"  #: as the `jupyter` extra of pyproject.toml, from conda-forge
+
+[pypi-dependencies]
+larixite = { path = ".", editable = true, extras = ["web"] }
+
+[tasks]
+lab = { cmd = "jupyter lab --notebook-dir=examples", description = "Start JupyterLab in the examples" }
+web = { cmd = "python run_local.py", description = "Start the web application on http://127.0.0.1:11564" }
+
+# ---------------------------------------------------------------------------------------
+# development
+# ---------------------------------------------------------------------------------------
+[feature.dev.pypi-dependencies]
+larixite = { path = ".", editable = true, extras = ["web", "dev", "doc"] }
+
+[feature.dev.tasks]
+test = { cmd = "python -m pytest -n auto", description = "Run the tests in parallel" }
+lint = { cmd = "ruff check larixite tests", description = "Check the code with ruff" }
+typecheck = { cmd = "mypy larixite", description = "Check the types with mypy" }
+hooks = { cmd = "pre-commit install", description = "Install the git hooks of pre-commit" }
+dist = { cmd = "python -m build", description = "Build the sdist and the wheel in dist/" }
+
+[environments]
+default = { solve-group = "larixite" }
+dev = { features = ["dev"], solve-group = "larixite" }

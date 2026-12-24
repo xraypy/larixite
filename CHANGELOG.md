@@ -14,6 +14,11 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 
 ## [2027.1.0 - not released yet]
 
+### General
+
+    - Added a `pixi` workspace (`pixi.toml`) with two environments: `default` to use larixite (library, web application, JupyterLab) and `dev` with the development tools. The environments are detached: they are stored in `~/.local/pixi`, not in the project directory. The installation with `pip` does not change
+    - Removed `crystal-toolkit` from the `jupyter` optional dependencies: the 3D visualization uses only `py3Dmol`. JupyterLab >= 4 is now required there (was 3)
+
 ### `fdmnes`
 
     - Added `get_params()`: the parameters shown by `show_params()` as an object, each with its value, default, description and the value used in the input; `changed()` gives those different from the default. `show_params()` shows also the used value if it is different (e.g. chosen by `optimize`, or not written without SCF)

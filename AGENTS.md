@@ -94,7 +94,7 @@ feffinp = cif2feffinp("tests/structs/ZnO_mp-2133.cif", absorber="Zn", edge="K", 
 ## Development
 
 ```bash
-pip install -e ".[dev,web]"
+pixi shell -e dev                                 # or, without pixi: pip install -e ".[dev,web]"
 python -m pytest -n auto                          # all the tests
 python -m pytest tests/test_fdmnes_params.py      # one file
 ruff check larixite tests
@@ -112,6 +112,7 @@ mypy larixite
 - The jobs must be restored exactly by `from_yaml()`, without the source file. Do not write absolute paths in their files.
 - The absorber is identified by a tag on its site (`ABSORBER_TAG`), because the indexes change when the structure is
   modified. Never choose another atom silently: raise an error.
+- The dependencies are in `pyproject.toml`, and `pixi.toml` takes them from there. After a change run `pixi lock`.
 - Do not edit `larixite/version.py`: it is written by `setuptools_scm`.
 - Report the changes in `CHANGELOG.md`, under the version not released yet. Versions are `YYYY.MAJOR.MINOR`, where MAJOR
   is a change of the API.
