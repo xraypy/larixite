@@ -1,5 +1,9 @@
 # Pixi workspace of larixite, see https://pixi.sh
 #
+# Install pixi, if missing:
+#   Linux, macOS   curl -fsSL https://pixi.sh/install.sh | bash
+#   Windows        winget install prefix-dev.pixi
+#
 # Environments:
 #   default  to use larixite: the library, the web application and JupyterLab
 #   dev      to develop larixite: the default one + tests, ruff, mypy, build, sphinx
@@ -46,6 +50,7 @@ test = { cmd = "python -m pytest -n auto", description = "Run the tests in paral
 lint = { cmd = "ruff check larixite tests", description = "Check the code with ruff" }
 typecheck = { cmd = "mypy larixite", description = "Check the types with mypy" }
 hooks = { cmd = "pre-commit install", description = "Install the git hooks of pre-commit" }
+build-docs = { cmd = "python doc/build_docs.py", description = "Build the documentation; --open opens it in the browser" }
 dist = { cmd = "python -m build", description = "Build the sdist and the wheel in dist/" }
 
 [environments]

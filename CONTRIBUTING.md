@@ -26,7 +26,9 @@ Start working on the code once the solution is agreed in the issue.
    git switch -c fix-cif-occupancy upstream/main
    ```
 
-3. Install larixite with the development tools. With [pixi](https://pixi.sh), the `dev` environment contains everything:
+3. Install larixite with the development tools. With [pixi](https://pixi.sh), the `dev` environment contains everything.
+   If you do not have pixi, install it with `curl -fsSL https://pixi.sh/install.sh | bash` (Linux, macOS) or
+   `winget install prefix-dev.pixi` (Windows), then open a new terminal.
 
    ```bash
    pixi shell -e dev

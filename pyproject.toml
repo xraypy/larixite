@@ -55,7 +55,7 @@ Tracker = "https://github.com/xraypy/larixite/issues"
 web = ["flask"]
 jupyter = ["jupyterlab>=4"]
 test = ["pytest", "pytest-cov", "pygments"]
-doc = ["sphinx"]
+doc = ["sphinx", "myst-parser"]
 dev = [
     "larixite[test]",
     "build",

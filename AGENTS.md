@@ -22,6 +22,7 @@ AI must be disclosed in the pull request, and an agent must not open pull reques
 | `larixite/webapp/` | Flask web application, run locally with `python run_local.py` |
 | `larixite/struct2xas.py` | **Deprecated**, to be removed: do not use or extend it, nor the files named `*_to_remove*` |
 | `examples/fdmnes_xas_workflow.ipynb` | Full FDMNES workflow, the best source of examples |
+| `doc/` | Sphinx documentation, built with `pixi run build-docs`. It includes `CONTRIBUTING.md` and `FDMNES_INPUTS.md` |
 | `CHANGELOG.md` | What changed, with the reasons of the API changes |
 
 ## Usage
@@ -94,6 +95,7 @@ feffinp = cif2feffinp("tests/structs/ZnO_mp-2133.cif", absorber="Zn", edge="K", 
 ## Development
 
 ```bash
+curl -fsSL https://pixi.sh/install.sh | bash      # install pixi, only if it is missing
 pixi shell -e dev                                 # or, without pixi: pip install -e ".[dev,web]"
 python -m pytest -n auto                          # all the tests
 python -m pytest tests/test_fdmnes_params.py      # one file

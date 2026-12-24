@@ -17,21 +17,18 @@ This project includes:
 2. Python code to convert structures from the AMCSD database, other CIF files,
    or XYZ coordinates into atomic clusters for XAS calculations with FEFF,
    FDMNES, and other XAS calculation tools.
-3. A basic web application to guide those conversions. See `Larixite WebApp`_.
+3. A basic web application to guide those conversions. See `Larixite WebApp`_
+   and :doc:`how to use it <user/webapp>`.
 
 
-Installation
-------------------
+Documentation
+--------------
 
-Either install from PyPI with::
+.. toctree::
+   :maxdepth: 2
 
-    > pip install larixite
-
-
-or download and unpack this code and install with::
-
-
-    > pip install .
+   user/index
+   developer/index
 
 
 Status
@@ -40,21 +37,3 @@ Status
 Larixite has been in rapid development, but is also a spin-off from code that
 has been in `xraylarch`_ for many years.  That is, while many parts of the code
 are moving rapidly, much of the code is reasonably stable.
-
-
-Web App
-----------
-
-
-The `Larixite WebApp`_ can be run locally for debugging or for local
-deployment.  To do this, install the extra wed dependencies (essentially only
-Flask is needed) with::
-
-    > pip install ".[web]"
-
-
-and run the script "run_local.py" with::
-
-      > python run_local.py
-
-will launch a local web server with the app running at http://127.0.0.1:11564/

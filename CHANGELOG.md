@@ -17,6 +17,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 ### General
 
     - Added a `pixi` workspace (`pixi.toml`) with two environments: `default` to use larixite (library, web application, JupyterLab) and `dev` with the development tools. The environments are detached: they are stored in `~/.local/pixi`, not in the project directory. The installation with `pip` does not change
+    - Documentation: added a user guide (installation, how to use the web application) and a developer guide (contributing, FDMNES input parameters). `doc/build_docs.py --open`, or `pixi run build-docs --open`, builds it locally; `myst-parser` added to the `doc` optional dependencies
     - Removed `crystal-toolkit` from the `jupyter` optional dependencies: the 3D visualization uses only `py3Dmol`. JupyterLab >= 4 is now required there (was 3)
 
 ### `fdmnes`

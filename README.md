@@ -32,7 +32,12 @@ Download and unpack this code and install with
 ### with pixi
 
 [Pixi](https://pixi.sh) creates a complete environment, with larixite, its web
-application and JupyterLab. Download this code with git and, in its directory:
+application and JupyterLab.
+
+If you do not have pixi, install it with `curl -fsSL https://pixi.sh/install.sh | bash` (Linux, macOS) or
+`winget install prefix-dev.pixi` (Windows), then open a new terminal.
+
+Download this code with git and, in its directory:
 
     > pixi run lab      # JupyterLab, with the example notebooks
     > pixi run web      # the web application
