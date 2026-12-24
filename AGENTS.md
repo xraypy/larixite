@@ -22,7 +22,7 @@ AI must be disclosed in the pull request, and an agent must not open pull reques
 | `larixite/webapp/` | Flask web application, run locally with `python run_local.py` |
 | `larixite/struct2xas.py` | **Deprecated**, to be removed: do not use or extend it, nor the files named `*_to_remove*` |
 | `examples/fdmnes_xas_workflow.ipynb` | Full FDMNES workflow, the best source of examples |
-| `doc/` | Sphinx documentation, built with `pixi run build-docs`. It includes `CONTRIBUTING.md` and `FDMNES_INPUTS.md` |
+| `doc/` | Sphinx documentation, built with `pixi run build-docs`. It reuses the `.md` files of the repository, do not copy their text |
 | `CHANGELOG.md` | What changed, with the reasons of the API changes |
 
 ## Usage

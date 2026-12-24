@@ -32,6 +32,8 @@ extensions = ['sphinx.ext.autodoc',
 # Markdown pages
 myst_enable_extensions = ['deflist']
 myst_heading_anchors = 3
+# the sections of README.md included in a page can start from the third level
+suppress_warnings = ['myst.header']
 
 intersphinx_mapping = {'py': ('https://docs.python.org/3/', None)}
 
@@ -215,17 +217,31 @@ REPO_URL = 'https://github.com/xraypy/larixite/blob/main'
 
 # page of the documentation: file in the repository
 REPO_PAGES = {'developer/contributing': 'CONTRIBUTING.md',
+              'developer/ai_policy': 'AI_POLICY.md',
+              'developer/changelog': 'CHANGELOG.md',
               'developer/fdmnes_inputs': 'larixite/fdmnes/FDMNES_INPUTS.md'}
 
 
 def read_repo_page(app, docname, source):
-    """Read the page from the repository, with its relative links pointing to GitHub"""
+    """Read the page from the repository
+
+    Its relative links point to the pages of the documentation, or to GitHub for the other files.
+    """
     if docname not in REPO_PAGES:
         return
     path = REPO_DIR / REPO_PAGES[docname]
-    folder = Path(REPO_PAGES[docname]).parent.as_posix()
-    url = REPO_URL if folder == '.' else f'{REPO_URL}/{folder}'
-    source[0] = re.sub(r'\]\((?![a-z]+:|#)', f']({url}/', path.read_text(encoding='utf-8'))
+    pages = {REPO_DIR / name: page for page, name in REPO_PAGES.items()}
+
+    def new_link(match):
+        target = (path.parent / match[1]).resolve()
+        if target in pages:
+            return f'](/{pages[target]}.md)'
+        return f']({REPO_URL}/{target.relative_to(REPO_DIR).as_posix()})'
+
+    text = re.sub(r'\]\((?![a-z]+:|#)([^)\s]+)\)', new_link, path.read_text(encoding='utf-8'))
+    if path.name == 'CHANGELOG.md':  # its lists are indented, Markdown would show them as code
+        text = re.sub(r'^ {4}(?=- )', '', text, flags=re.MULTILINE)
+    source[0] = text
     app.env.note_dependency(str(path))
 
 

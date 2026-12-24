@@ -103,23 +103,10 @@ The input files are plain text. Check them before the calculation, and edit them
 (run-it-on-your-computer)=
 ## Run it on your computer
 
-With [pixi](https://pixi.sh), in the directory of the source code:
-
-```bash
-pixi run web
+```{include} ../../README.md
+:start-after: "## Web application"
+:end-before: "## Status"
 ```
-
-If you do not have pixi, install it with `curl -fsSL https://pixi.sh/install.sh | bash` (Linux, macOS) or
-`winget install prefix-dev.pixi` (Windows), then open a new terminal.
-
-With pip:
-
-```bash
-pip install ".[web]"
-python run_local.py
-```
-
-Then open <http://127.0.0.1:11564/> in your browser. Press `Ctrl+C` in the terminal to stop the application.
 
 - At the first start, the full database (27 MB) is downloaded to `~/.larch`. Without a connection, a smaller version is
   used, which is included in larixite.

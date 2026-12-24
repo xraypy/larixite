@@ -21,6 +21,11 @@ python doc/build_docs.py --open
 The result is in `doc/_build/html`. Add `--clean` to rebuild all the pages, and `--strict` to fail if there is a warning,
 for example a broken link.
 
-The pages [Contributing](contributing.md) and [FDMNES input parameters](fdmnes_inputs.md) are read from
-`CONTRIBUTING.md` and `larixite/fdmnes/FDMNES_INPUTS.md`: edit those files, not the ones in `doc/developer`. The list is in
-`REPO_PAGES`, in `doc/conf.py`.
+**The documentation reuses the `.md` and `.rst` files that already exist, it does not recreate them.** Before writing a
+page, look for a file to include. Edit these files, not the pages of the documentation:
+
+- `CONTRIBUTING.md`, `AI_POLICY.md`, `CHANGELOG.md` and `larixite/fdmnes/FDMNES_INPUTS.md` are read as whole pages of this
+  guide. The list is in `REPO_PAGES`, in `doc/conf.py`.
+- The home page, the installation and the instructions to run the web application locally include sections of
+  `README.md`. They are found by their titles: if you change a title there, change it also in the `include` directives.
+  Links in `README.md` must be complete (`https://...`), so that they work also on PyPI.
