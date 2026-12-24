@@ -13,10 +13,12 @@ One attribute for each FDMNES card:
 import difflib
 import re
 import textwrap
+from pathlib import Path
 from typing import Annotated, Any
 
 import numpy as np
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pymatgen.core import Element
 
 from larixite.fdmnes.cards import SPACER, DeprecationError
 from larixite.fdmnes.models import AtomConf, Polarization, Screening, to_number
@@ -304,6 +306,54 @@ AtomConfs = Annotated[list[AtomConf] | bool | None, BeforeValidator(_atom_conf)]
 ScreeningValue = Annotated[Screening | int | float | bool | None, BeforeValidator(_screening)]
 
 
+
+
+class ParamInfo(BaseModel):
+    """A parameter of `FdmnesXasInput`"""
+
+    name: str
+    value: Any  #: the attribute
+    used: Any  #: the value for the input: chosen by larixite if `value` is None, None if it is not written
+    default: Any
+    description: str
+    required: bool = False  #: always given by the user, without default
+
+    @property
+    def is_default(self) -> bool:
+        return not self.required and bool(self.value == self.default)
+
+
+class ParamsTable(BaseModel):
+    """Parameters of `FdmnesXasInput`, `print()` shows them as a table"""
+
+    params: list[ParamInfo]
+
+    def __getitem__(self, name: str) -> ParamInfo:
+        for param in self.params:
+            if param.name == name:
+                return param
+        raise KeyError(name)
+
+    def changed(self) -> list[ParamInfo]:
+        """Parameters different from their default, without the required ones"""
+        return [param for param in self.params if not param.required and not param.is_default]
+
+    def __str__(self) -> str:
+        lines: list[str] = []
+        for param in self.params:
+            text = _param_text(param.value)
+            if param.used is None and param.value is not None:
+                text += " (not written)"
+            elif param.used != param.value:
+                text += f" -> {_param_text(param.used)}"
+            lines.append(f"{param.name:18s} {text:32s} {param.description}")
+        return "\n".join(lines)
+
+
+def _param_text(value: Any) -> str:
+    if isinstance(value, Path):
+        return str(value)
+    return repr(value.symbol if isinstance(value, Element) else value)
 
 
 class FdmnesParams(BaseModel):

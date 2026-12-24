@@ -28,6 +28,7 @@ from larixite.struct import get_structure, get_structure_from_text, get_structur
 from larixite.struct.xas import (
     ABSORBER_TAG,
     SiteElement,
+    UniqueSites,
     XasStructure,
     site_elements,
     site_label,
@@ -52,6 +53,8 @@ from larixite.fdmnes.params import (
     REMOVED_PARAMS,
     REMOVED_TEMPLATE,
     FdmnesParams,
+    ParamInfo,
+    ParamsTable,
     convert_old_params,
     correct_edge,
     default_edge,
@@ -66,6 +69,10 @@ TEMPLATE_FOLDER = Path(Path(__file__).parent.parent, "templates")
 
 #: tolerance used by FDMNES to bring fractional coordinates into [0, 1)
 FDMNES_FRAC_EPS = 1e-7
+
+#: parameters without effect if their main one (`scf`, `convolution`) is off
+SCF_PARAMS = ("scf_exc", "nself", "pself")
+CONVOLUTION_PARAMS = ("ecut", "dec", "gamma_hole", "ecent", "elarg", "gamma_max", "gaussian", "estart")
 
 
 def wrap_frac_coord(x: float, eps: float = FDMNES_FRAC_EPS) -> float:
@@ -411,6 +418,10 @@ class FdmnesXasInput(FdmnesParams):
         unit = "fractional" if is_crystal else "A"
         return f"{name}{label} at {' '.join(f'{x:.4f}' for x in coords)} ({unit})"
 
+    def get_unique_sites(self) -> UniqueSites:
+        """Inequivalent sites, with the indexes for `absorber` and `AtomConf`"""
+        return self._xs.get_unique_sites()
+
     def show_unique_sites(self) -> None:
         """Print the inequivalent sites, with the indexes for `absorber` and `AtomConf`"""
         self._xs.show_unique_sites()
@@ -426,19 +437,43 @@ class FdmnesXasInput(FdmnesParams):
         logger.error(errmsg)
         raise ValueError(errmsg)
 
-    def show_params(self) -> None:
-        """Print all the parameters: attribute, value and description"""
-        rows: list[tuple[str, str, str]] = []
+    def _default(self, name: str) -> Any:
+        """Default of a parameter, for this absorber and structure"""
+        if name == "edge":
+            return default_edge(self.absorber.Z)
+        if name == "struct_type":
+            return "crystal" if isinstance(self._xs, XasStructureCif) else "molecule"
+        return type(self).model_fields[name].get_default(call_default_factory=True)
+
+    def get_params(self) -> ParamsTable:
+        """All the parameters, as an object (`show_params()` prints them)"""
+        used = self._used_values()
+        params: list[ParamInfo] = []
         for name, info in type(self).model_fields.items():
             value = getattr(self, name)
-            text = value.symbol if isinstance(value, Element) else value
-            text = str(text) if isinstance(text, Path) else repr(text)
+            required = name in ("structpath", "absorber")
             description = info.description or ""
             if name == "absorber" and self.absorber_site_only:
                 description += f", only the atom {self._absorber_line()}"
-            rows.append((name, text, description))
-        for name, text, description in rows:
-            print(f"{name:18s} {text:32s} {description}")
+            params.append(
+                ParamInfo(
+                    name=name,
+                    value=value,
+                    used=used.get(name, value),
+                    default=None if required else self._default(name),
+                    description=description,
+                    required=required,
+                )
+            )
+        return ParamsTable(params=params)
+
+    def show_params(self) -> None:
+        """Print all the parameters: attribute, value and description (see `get_params()`)
+
+        The value used in the input is also shown if it is different (`value -> used`,
+        or `not written`), e.g. for the parameters chosen by `optimize`.
+        """
+        print(self.get_params())
 
     @property
     def xs(self):
@@ -532,18 +567,41 @@ class FdmnesXasInput(FdmnesParams):
         return params
 
     def _get_values(self) -> dict[str, Any]:
-        """Values of the parameters written in the input: attributes, completed by `optimize`"""
-        values: dict[str, Any] = {name: getattr(self, name) for name in KEYWORDS}
-        if not self.optimize:
-            return values
-        added = {k: v for k, v in self.optimize_params().items() if values[k] is None}
+        """Values of the parameters for the input: attributes, completed by `optimize`"""
+        added = self._added_values()
         if added:
             logger.info(f"optimize: {', '.join(f'{k}={v}' for k, v in added.items())}")
         if added.get("spinorbit"):
             logger.info(
                 "Spinorbit enabled. **NOTE**: the simulations are typically 4 to 8 times longer and need 2 times more memory space"
             )
-        return values | added
+        return {name: getattr(self, name) for name in KEYWORDS} | added
+
+    def _added_values(self) -> dict[str, bool | float]:
+        """Values chosen by `optimize`, only for the parameters left at None"""
+        if not self.optimize:
+            return {}
+        return {name: value for name, value in self.optimize_params().items() if getattr(self, name) is None}
+
+    def _used_values(self) -> dict[str, Any]:
+        """As `_get_values()`, with the default `R_self` and None for the parameters without effect"""
+        values: dict[str, Any] = {name: getattr(self, name) for name in KEYWORDS} | self._added_values()
+        if self._scf_is_on(values):
+            values["rself"] = self._get_rself(values)
+        else:
+            values |= dict.fromkeys(SCF_PARAMS)
+        if not values["convolution"]:
+            values |= dict.fromkeys(CONVOLUTION_PARAMS)
+        return values
+
+    @staticmethod
+    def _scf_is_on(values: dict[str, Any]) -> bool:
+        """`SCF_exc` turns SCF on"""
+        return bool(values["scf"] or (values["scf"] is None and values["scf_exc"]))
+
+    def _get_rself(self, values: dict[str, Any]) -> Any:
+        """SCF radius used with SCF"""
+        return float(min(self.radius, 3.5)) if values["rself"] is None else values["rself"]
 
     def get_structure(self, struct_type: str | None = None) -> str:
         """Get the text of the structure section of the input (see `get_structure_cards()`)"""
@@ -929,24 +987,21 @@ class FdmnesXasInput(FdmnesParams):
         Without SCF, FDMNES still uses `R_self` (one cycle to get the Fermi level)
         with min(Radius, 3.5) by default: it is written only if given.
         """
-        #: SCF_exc turns SCF on
-        if values["scf"] or (values["scf"] is None and values["scf_exc"]):
-            if values["rself"] is None:
-                values = values | {"rself": float(min(self.radius, 3.5))}
+        if self._scf_is_on(values):
+            values = values | {"rself": self._get_rself(values)}
             return self._cards(values, "scf", "scf_exc", "rself", "nself", "pself")
-        self._warn_unused(values, "scf", "scf_exc", "nself", "pself")
+        self._warn_unused(values, "scf", *SCF_PARAMS)
         return self._cards(values, "rself")
 
     def _convolution_cards(self, values: dict[str, Any]) -> list[Card]:
         """Convolution: all its cards or none (`Conv_out` alone starts the convolution)"""
-        names = ("ecut", "dec", "gamma_hole", "ecent", "elarg", "gamma_max", "gaussian", "estart")
         if not values["convolution"]:
-            self._warn_unused(values, "convolution", *names)
+            self._warn_unused(values, "convolution", *CONVOLUTION_PARAMS)
             return []
         return [
             self._card("Convolution"),
             self._card("Conv_out", f"{self.fileout_prefix}_conv"),
-            *self._cards(values, *names),
+            *self._cards(values, *CONVOLUTION_PARAMS),
         ]
 
     def _extra_cards(self) -> list[Card]:

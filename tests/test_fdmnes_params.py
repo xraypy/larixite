@@ -1,6 +1,7 @@
 """Parameters of `FdmnesXasInput`: one attribute for each FDMNES card"""
 
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -248,11 +249,34 @@ def test_atom_mistakes(options: dict[str, Any], match: str) -> None:
 
 def test_show_unique_sites(capsys: pytest.CaptureFixture[str]) -> None:
     FdmnesXasInput(MAGNETITE, absorber="Fe").show_unique_sites()
-    rows = [[col.strip() for col in line.split("\t")] for line in capsys.readouterr().out.splitlines()[1:]]
+    rows = [re.split(r"\s{2,}", line) for line in capsys.readouterr().out.splitlines()[1:]]
     assert rows[0][:4] == ["iunique", "istruct", "isite", "label"]
     assert [row[:3] for row in rows[1:]] == [["0 (abs)", "0-15", "0: Fe, 1: Ti"], ["1", "16-23", "0: Fe"], ["2", "24-55", "0: O"]]
     FdmnesXasInput(FE3O4, absorber="Fe").show_unique_sites()
-    assert "0-15" in (row := capsys.readouterr().out.splitlines()[2]) and row.split("\t")[5].strip() == "1.0"
+    assert "0-15" in (row := capsys.readouterr().out.splitlines()[2]) and re.split(r"\s{2,}", row)[5] == "1.0"
+
+
+def test_get_unique_sites() -> None:
+    f = FdmnesXasInput(MAGNETITE, absorber="Fe")
+    table = f.get_unique_sites()
+    assert (table.absorber, [site.iunique for site in table.sites]) == ("Fe", [0, 1, 2])
+    mixed, tetra, oxygen = table.sites
+    assert table.absorber_sites == [mixed, tetra]
+    assert mixed.istruct == list(range(16)) and mixed.multiplicity == 16
+    assert [elem.symbol for elem in mixed.elements] == ["Fe", "Ti"]  #: `isite`
+    assert [mixed.occupancy(symbol) for symbol in ("Fe", "Ti", "O", None)] == [0.823, 0.177, 0, 1]
+    assert oxygen.frac_coords == pytest.approx(f.xs.struct[oxygen.istruct[0]].frac_coords)
+    assert [site.is_absorber for site in table.sites] == [True, False, False]
+    f.absorber = tetra.iunique  # type: ignore[assignment]
+    assert [site.is_absorber for site in f.get_unique_sites().sites] == [False, True, False]
+    assert type(table).model_validate_json(table.model_dump_json()) == table
+
+
+def test_get_unique_sites_molecule() -> None:
+    table = FdmnesXasInput(VO6, absorber="V").get_unique_sites()
+    assert len(table.sites) == 7 and len(table.absorber_sites) == 1
+    assert all(site.frac_coords is None and site.multiplicity == 1 for site in table.sites)
+    assert len(str(table).splitlines()) == 9
 
 
 def test_absorber_supercell_p1() -> None:
@@ -332,6 +356,53 @@ def test_show_params(capsys: pytest.CaptureFixture[str]) -> None:
     zno(quadrupole=True).show_params()
     out = "\n" + capsys.readouterr().out
     assert all(f"\n{name} " in out for name in FdmnesXasInput.model_fields)
+
+
+def test_get_params() -> None:
+    assert zno().get_params().changed() == []
+    assert FdmnesXasInput(VO6, absorber="V").get_params().changed() == []  #: molecule by default
+    f = zno(quadrupole=True, radius=5)
+    table = f.get_params()
+    assert [param.name for param in table.params] == list(FdmnesXasInput.model_fields)
+    assert {param.name: param.value for param in table.changed()} == {"quadrupole": True, "radius": 5}
+    assert table["radius"].default == 7 and table["absorber"].value == Element("Zn")
+    with pytest.raises(KeyError, match="radus"):
+        table["radus"]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"scf": True},
+        {"scf": True, "radius": 3},
+        {"scf": True, "rself": False},
+        {"scf_exc": True},
+        {"scf": False, "scf_exc": True, "rself": 4},
+        {"optimize": True},
+        {"optimize": True, "scf": False, "quadrupole": False},
+        {"optimize": True, "struct_type": "molecule", "radius": 3},
+        {"convolution": False, "gaussian": 1},
+        {"screening": 0.5, "polarize": True},
+    ],
+)
+def test_used_values_are_those_written(params: dict[str, Any]) -> None:
+    f = zno(**params)
+    table = f.get_params()
+    written = cards(f)
+    for name, keyword in KEYWORDS.items():
+        used = table[name].used
+        assert (used not in (None, False)) == (keyword in written), name
+        if isinstance(used, (int, float)) and not isinstance(used, bool) and name != "screening":
+            assert [float(x) for x in written[keyword][0]] == [used], name
+
+
+def test_show_params_used(log: pytest.LogCaptureFixture) -> None:
+    lines = {line.split()[0]: line for line in str(zno(optimize=True, convolution=False).get_params()).splitlines()}
+    assert "None -> True" in lines["scf"] and "None -> 3.5" in lines["rself"]
+    assert "8 (not written)" in lines["gamma_max"]
+    assert "->" not in lines["green"] and "not written" not in lines["green"]
+    assert not log.records  #: the messages are only for the input
 
 
 EXTRA = """

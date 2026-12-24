@@ -12,6 +12,16 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
 - `MAJOR`: major feature (= change in API, no backward compatibility)
 - `MINOR`: minor feature (= bug fixes, minor changes not affecting the API, backward compatible)
 
+## [2027.1.0 - not released yet]
+
+### `fdmnes`
+
+    - Added `get_params()`: the parameters shown by `show_params()` as an object, each with its value, default, description and the value used in the input; `changed()` gives those different from the default. `show_params()` shows also the used value if it is different (e.g. chosen by `optimize`, or not written without SCF)
+
+### `struct`
+
+    - Added `get_unique_sites()` to `XasStructure` and `FdmnesXasInput`: the sites shown by `show_unique_sites()` as an object, with all the indexes, elements and occupancies. The columns of the printed table are aligned
+
 ## [2026.2.0 - not released yet]
 
 ### General

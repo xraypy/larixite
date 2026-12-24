@@ -17,7 +17,7 @@ from random import Random
 from pydantic import BaseModel
 from pymatgen.core import Molecule, Structure, Element, Site
 from pymatgen.transformations.transformation_abc import AbstractTransformation
-from larixite.utils import fcompact, get_logger, pprint
+from larixite.utils import fcompact, get_logger
 
 TOIMPLEMENT = "To implement as subclass, depending on the input structure file format"
 ABSORBER_TAG = "larixite_absorber"  #: site property (True on one site) identifying the absorber atom
@@ -108,6 +108,76 @@ def _index_ranges(indexes: list[int], maxlen: int = 40) -> str:
             parts.append([i, i])
     text = ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
     return text if len(text) <= maxlen else text[:maxlen].rsplit(",", 1)[0] + ",..."
+
+
+def _xyz(coords: np.ndarray) -> tuple[float, float, float]:
+    x, y, z = coords
+    return float(x), float(y), float(z)
+
+
+def _coords_text(coords: tuple[float, float, float] | None) -> str:
+    """Coordinates of a site for the tables (-0 written as 0)"""
+    return "-" if coords is None else " ".join(f"{round(x, 5) + 0.0:.5f}" for x in coords)
+
+
+class UniqueSite(BaseModel):
+    """An inequivalent site of a structure"""
+
+    iunique: int  #: index of the inequivalent site
+    istruct: list[int]  #: indexes in the pymatgen structure of all the equivalent atoms
+    elements: list[SiteElement]  #: elements sharing the site, `isite` is the index in this list
+    species_string: str  #: as given by pymatgen, e.g. `Fe:0.823, Ti:0.177`
+    label: str | None
+    wyckoff: str | None
+    cart_coords: tuple[float, float, float]  #: Angstrom
+    frac_coords: tuple[float, float, float] | None  #: None for molecules
+    is_absorber: bool  #: True for the site of the absorber atom
+
+    @property
+    def multiplicity(self) -> int:
+        """Number of equivalent atoms"""
+        return len(self.istruct)
+
+    def occupancy(self, symbol: str | None = None) -> float:
+        """Occupancy of an element (0 if it is not on the site), or the total one"""
+        return round(sum(elem.occupancy for elem in self.elements if symbol in (None, elem.symbol)), 6)
+
+
+class UniqueSites(BaseModel):
+    """Inequivalent sites of a structure, `print()` shows them as a table"""
+
+    name: str  #: name of the structure
+    absorber: str  #: symbol of the absorbing element
+    sites: list[UniqueSite]
+
+    @property
+    def absorber_sites(self) -> list[UniqueSite]:
+        """All the sites with the absorbing element"""
+        return [site for site in self.sites if self.absorber in [elem.symbol for elem in site.elements]]
+
+    def __str__(self) -> str:
+        rows = [
+            ["iunique", "istruct", "isite", "label", "frac_coords", "occu", "cart_coords", "nsites", "wyckoff", "species_string"]
+        ]  # fmt: skip
+        with_absorber = [site.iunique for site in self.absorber_sites]
+        for site in self.sites:
+            rows.append(
+                [
+                    f"{site.iunique} (abs)" if site.is_absorber else str(site.iunique),
+                    _index_ranges(site.istruct),
+                    ", ".join(f"{i}: {elem.symbol}" for i, elem in enumerate(site.elements)),
+                    str(site.label),
+                    _coords_text(site.frac_coords),
+                    str(site.occupancy(self.absorber if site.iunique in with_absorber else None)),
+                    _coords_text(site.cart_coords),
+                    str(site.multiplicity),
+                    str(site.wyckoff),
+                    site.species_string,
+                ]
+            )
+        widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+        lines = ["  ".join(text.ljust(width) for text, width in zip(row, widths)).rstrip() for row in rows]
+        return "\n".join([f"Unique sites for {self.name}", *lines])
 
 
 def site_label(site: Site) -> str:
@@ -685,57 +755,37 @@ class XasStructure:
                 )
         return mol
 
-    def show_unique_sites(self):
-        """Show a tabular print for self.unique_sites
+    def get_unique_sites(self) -> UniqueSites:
+        """Inequivalent sites, as an object (`show_unique_sites()` prints them)"""
+        equivalent: dict[int, list[int]] = {}
+        for i, site in enumerate(self.struct):
+            equivalent.setdefault(self.unique_map.get(site_label(site), 0) - 1, []).append(i)
+        #: inequivalent site containing the absorber atom (any of its equivalent atoms)
+        abs_unique = self.absorber_unique_idx
+        sites: list[UniqueSite] = []
+        for idx, site, istruct, _, _, wyckoff in self.unique_sites:
+            frac_coords = getattr(site, "frac_coords", None)
+            sites.append(
+                UniqueSite(
+                    iunique=idx,
+                    istruct=equivalent.get(idx, [istruct]),
+                    elements=site_elements(site),
+                    species_string=site.species_string,
+                    label=site.label,
+                    wyckoff=wyckoff,
+                    cart_coords=_xyz(site.coords),
+                    frac_coords=None if frac_coords is None else _xyz(frac_coords),
+                    is_absorber=idx == abs_unique,
+                )
+            )
+        return UniqueSites(name=self.name, absorber=self.absorber.symbol, sites=sites)
+
+    def show_unique_sites(self) -> None:
+        """Print the inequivalent sites (see `get_unique_sites()`)
 
         - `iunique`: index of the inequivalent site
         - `istruct`: indexes in `self.struct` of all its equivalent atoms
         - `isite`: index of the elements sharing the site (usually only 0)
+        - `occu`: occupancy of the absorber, or of all the elements on the sites without it
         """
-        header = [
-            "iunique",
-            "istruct",
-            "isite",
-            "label",
-            "frac_coords",
-            "occu",
-            "cart_coords",
-            "nsites",
-            "wyckoff",
-            "species_string",
-        ]
-        infos = []
-        #: inequivalent site containing the absorber atom (any of its equivalent atoms)
-        abs_unique = self.absorber_unique_idx
-        equivalent: dict[int, list[int]] = {}
-        for i, site in enumerate(self.struct):
-            equivalent.setdefault(self.unique_map.get(site_label(site), 0) - 1, []).append(i)
-        for idx, site, istruct, occupancy, len_sites, wyckoff in self.unique_sites:
-            try:
-                frac_coords = site.frac_coords
-            except AttributeError:
-                frac_coords = [None, None, None]
-            elements = site_elements(site)
-            found = [elem.occupancy for elem in elements if elem.symbol == self.absorber.symbol]
-            occupancy = round(found[0] if found else sum(elem.occupancy for elem in elements), 6)
-            istruct = _index_ranges(equivalent.get(idx, [istruct]))
-            if idx == abs_unique:
-                idx = f"{idx} (abs)"
-            infos.append(
-                [
-                    idx,
-                    istruct,
-                    ", ".join(f"{i}: {elem.symbol}" for i, elem in enumerate(elements)),
-                    site.label,
-                    frac_coords,
-                    occupancy,
-                    site.coords,
-                    len_sites,
-                    wyckoff,
-                    site.species_string,
-                ]
-            )
-        matrix = [header]
-        matrix.extend(infos)
-        print(f"Unique sites for {self.name}")
-        pprint(matrix)
+        print(self.get_unique_sites())
