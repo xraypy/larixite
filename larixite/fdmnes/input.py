@@ -285,8 +285,12 @@ class FdmnesXasInput(FdmnesParams):
                 )
                 logger.error(errmsg)
                 raise ValueError(errmsg)
+            if params.setdefault("frame", xs.frame) != xs.frame:
+                errmsg = f"frame {params['frame']} differs from the frame {xs.frame} of the structure"
+                logger.error(errmsg)
+                raise ValueError(errmsg)
         else:
-            xs = get_structure(Path(structpath), absorber=absorber)
+            xs = get_structure(Path(structpath), absorber=absorber, frame=params.get("frame", 0))
         edge = params.pop("edge", None)
         params["edge"] = default_edge(absorber.Z) if edge is None else correct_edge(edge)
         if params.get("struct_type") is None:
@@ -1404,6 +1408,7 @@ class FdmnesXasInput(FdmnesParams):
                 f"{yamlpath.name}: absorber site {xs.absorber_idx} (tag) differs from the recorded {record['absorber_idx']}"
             )
         xs.modifications = list(record.get("modifications", []))
+        kwargs.pop("frame", None)  #: the frame of the stored structure is used
         inp = cls(xs, **kwargs)
         if not record.get("modified", True):
             inp._restored = obj.copy()

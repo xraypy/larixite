@@ -47,6 +47,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - `struct_type="cif"` with a modified structure: a new CIF file (`{fileout_prefix}_struct.cif`) is written instead of copying the source one
     - Added `FdmnesXasInput.seed` (default 0): seed of the random filling of the partially occupied sites with `struct_type="molecule"` (see `XasStructure.build_cluster()`). The same seed gives the same input; to average over the configurations, use several seeds
     - Added `absorber_site_only` option (`struct_type="crystal"` only): calculate only the inequivalent site of the absorber atom (`Absorber`) instead of all sites of the absorbing element (`Z_absorber`)
+    - Fixed `FdmnesXasInput(path, absorber, frame=...)` with multi-frame files: the first structure was always used. With a `XasStructure`, `frame` is the one of the structure and a different value raises a `ValueError`
     - Fractional coordinates in the `Crystal` list are wrapped into [0, 1) as FDMNES does
     - `FdmnesXasInput` raises a `ValueError` if `absorber` differs from the absorber of the given `XasStructure`
     - The input file is not based on a template anymore: only the active cards are written, grouped in sections, without disabled cards and their values. `tmplpath` and `get_input(template=...)` are **removed** (`DeprecationError`); the SLURM template is not affected

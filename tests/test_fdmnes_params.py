@@ -4,15 +4,16 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import yaml
 from fdmnes_reference import parse_cards
 from pymatgen.core import Element
 
-from larixite.fdmnes import Atom, AtomConf, FdmnesXasInput, Polarization, Screening
+from larixite.fdmnes import Atom, AtomConf, FdmnesXasInput, Polarization, Screening, struct2fdmnes
 from larixite.fdmnes.cards import DeprecationError
 from larixite.fdmnes.params import KEYWORDS, correct_edge
-from larixite.struct import get_structure
+from larixite.struct import get_structure, get_structure_from_text
 
 STRUCTS = Path(__file__).parent / "structs"
 ZNO = STRUCTS / "ZnO_mp-2133.cif"
@@ -739,3 +740,29 @@ def test_atom_in_yaml(tmp_path: Path) -> None:
     g = FdmnesXasInput.from_yaml(yamlpath)
     assert g.atom_conf == confs and g.xs.absorber_idx == 1
     assert parse_cards(g.get_input()) == parse_cards(f.get_input())
+
+
+@pytest.mark.parametrize("frame", [0, 1])
+def test_frame_of_multi_frame_file(frame: int, tmp_path: Path) -> None:
+    """The frame asked is the one calculated, from a file, a structure or a text, and after a restore"""
+    xyz = STRUCTS / "GaBr_multi-frame.xyz"
+    xs = get_structure(xyz, "Ga", frame=frame)
+    other = get_structure(xyz, "Ga", frame=1 - frame)
+    f = FdmnesXasInput(xyz, "Ga", frame=frame, outdir=tmp_path)
+    assert f.frame == f._xs.frame == frame
+    assert np.allclose(f._xs.molecule.cart_coords, xs.molecule.cart_coords)
+    assert f.get_structure() != FdmnesXasInput(other, "Ga").get_structure()
+    #: from a XasStructure: its frame, a different one is refused
+    g = FdmnesXasInput(xs, "Ga")
+    assert g.frame == frame
+    assert g.get_structure() == f.get_structure()
+    with pytest.raises(ValueError, match="differs from the frame"):
+        FdmnesXasInput(xs, "Ga", frame=1 - frame)
+    #: from the text
+    assert get_structure_from_text(xyz.read_text(), "Ga", frame=frame, format="xyz").frame == frame
+    assert len(struct2fdmnes(xyz.read_text(), "Ga", frame=frame, format="xyz", filename="GaBr.xyz")) == 2
+    #: restored from the job
+    jobdir = f.write_input()
+    restored = FdmnesXasInput.from_yaml(next(Path(jobdir).glob("*params*.yaml")))
+    assert restored.frame == restored._xs.frame == frame
+    assert restored.get_structure() == f.get_structure()

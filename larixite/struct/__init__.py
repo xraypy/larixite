@@ -202,6 +202,7 @@ def get_structure_from_text(
             molecule=molecule,
             struct_type="crystal",
             absorber=absorber,
+            frame=frame,
         )
 
     #: XYZ
@@ -223,6 +224,7 @@ def get_structure_from_text(
             molecule=molecule,
             struct_type="molecule",
             absorber=absorber,
+            frame=frame,
         )
         os.unlink(xyz_tfile)
     else:

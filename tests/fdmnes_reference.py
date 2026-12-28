@@ -169,6 +169,10 @@ def intended_changes(cards: Cards) -> dict[str, str]:
 #: site had the occupancy of the absorber, or 1 -> see `test_partial_occupancy_crystal`
 WRONG_OCCUPANCY = {"magnetite mixed sites", "optimize Ti L23 (TDDFT)", "jarosite", "optimize jarosite"}
 
+#: the atoms of these references are wrong (fixed after 8ebe8f3): `frame` was ignored and the
+#: first structure of the file written -> see `test_frame_of_multi_frame_file`
+WRONG_FRAME = {"GaBr xyz, frame 1"}
+
 
 def fix_origin(cards: Cards) -> Cards:
     """Correct the space group of the spinels: origin choice 1 was written instead of 2
@@ -241,6 +245,8 @@ def compare_with_reference(name: str) -> dict[str, str]:
     ref, new = read_reference()[name], parse_cards(CASES[name].get_input())
     if name in WRONG_OCCUPANCY:
         ref, new = drop_occupancy(ref), drop_occupancy(new)
+    if name in WRONG_FRAME:
+        ref, new = ([card for card in cards if card[0] != "Molecule"] for cards in (ref, new))
     if CASES[name].struct == FE3O4:
         ref = merge_oxidation_states(ref)
     return compare_cards(ref, new)
