@@ -669,7 +669,3 @@ def test_crystal_coords_wrapped():
         for x in map(float, line.split()[1:4]):
             assert 0.0 <= x < 1.0
     assert "1.0000000000" not in f.get_structure()
-
-if __name__ == "__main__":
-    test_fdmnes()
-    test_green_scf_sync()
