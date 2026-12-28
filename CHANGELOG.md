@@ -79,6 +79,7 @@ The versioning scheme followed is `YYYY.MAJOR.MINOR`:
     - Web application: fix the address of the FEFF zip file failing for the uploaded CIF files, and show the link to the zip file also for them (it was only for the AMCSD entries)
     - Web application: fix `fdmfile.txt` of the uploaded CIF files, it had not the name of the input shown in the page
     - Fix `struct2fdmnes()` failing when the structure is given as a `Path`
+    - Fix `struct2fdmnes()` writing the absolute path of the structure file in the names of the FDMNES files
     - Restore `from larixite.fdmnes import logger`, broken by the module split (used in `examples/fdmnes_xas_workflow.ipynb`)
     - Fix `cif2feffinp` docstring referring to a non-existent `cif_sites()` function: it now documents how to list valid `absorber_site` values via `cif_cluster(...).atom_sites` / `.atom_site_labels` or `get_structure(...).show_unique_sites()` (#19)
     - `CIF_Cluster.absorber_sites` now holds 1-based unique-site indexes, consistent with `atom_sites` and the `absorber_site` argument (was 0-based)

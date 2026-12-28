@@ -766,3 +766,14 @@ def test_frame_of_multi_frame_file(frame: int, tmp_path: Path) -> None:
     restored = FdmnesXasInput.from_yaml(next(Path(jobdir).glob("*params*.yaml")))
     assert restored.frame == restored._xs.frame == frame
     assert restored.get_structure() == f.get_structure()
+
+
+@pytest.mark.parametrize("inp", [ZNO, str(ZNO)])
+@pytest.mark.parametrize("filename", [None, str(ZNO), ZNO.name])
+def test_struct2fdmnes_no_absolute_paths(inp: str | Path, filename: str | None) -> None:
+    """The FDMNES files are named after the structure file, without its directory"""
+    out = struct2fdmnes(inp, "Zn", filename=filename)
+    assert list(out) == ["fdmfile.txt", "ZnO_mp-2133_cif_Zn.inp"]
+    assert out["fdmfile.txt"] == "1\nZnO_mp-2133_cif_Zn.inp\n"
+    assert dict(parse_cards(out["ZnO_mp-2133_cif_Zn.inp"]))["Filout"] == [["ZnO_mp-2133_cif_Zn"]]
+    assert str(STRUCTS) not in "".join(out.values())

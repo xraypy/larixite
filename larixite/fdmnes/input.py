@@ -1496,7 +1496,8 @@ def struct2fdmnes(
     structs = get_structure_from_text(
         inp, absorber, frame=frame, format=format, filename=filename
     )
-    fout_prefix = f"{filename.replace('.', '_')}_{absorber.symbol}"
+    #: only the name of the file: the job does not contain absolute paths
+    fout_prefix = f"{Path(filename).name.replace('.', '_')}_{absorber.symbol}"
     fout_name = f"{fout_prefix}.inp"
     fdm = FdmnesXasInput(
         structs,
