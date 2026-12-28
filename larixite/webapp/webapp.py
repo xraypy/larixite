@@ -189,11 +189,13 @@ def cifs(cifid=None):
                 cifid = config['cifid']
                 if config['ciffile'] not in ('', None, 'None'):
                     cifid = config['ciffile']
+                    zipname = f'{Path(cifid).stem}_feff.zip'
                 elif config['cifid'] is not None:
                     cifid = config['cifid']
+                    zipname = f'AMSCD_{cifid}_feff.zip'
                     config['cif_link'] = (f'AMSCD_{cifid}.cif', cifid)
-                    config['zip_link'] = (f'AMSCD_{cifid}_feff.zip', cifid,
-                                          absorber, edge, cluster_size, with_h, 'feff', 0, 0)
+                config['zip_link'] = (zipname, cifid, absorber, edge,
+                                      cluster_size, with_h, 'feff', 0, 0)
                 config['out_links'] = {}
                 for slabel, sindex in config['all_sites'][absorber].items():
                     link = f'feff_{cifid}_{absorber}{sindex}_{edge}.inp'
@@ -215,12 +217,14 @@ def cifs(cifid=None):
                 cifid = config['cifid']
                 if config['ciffile'] not in ('', None, 'None'):
                     cifid = ciffile = config['ciffile']
+                    zipname = f'{Path(cifid).stem}_fdmnes.zip'
                 elif config['cifid'] is not None:
                     cifid = config['cifid']
                     ciffile = f'AMSCD_{cifid}.cif'
+                    zipname = f'AMSCD_{cifid}_fdmnes.zip'
                     config['cif_link'] = (f'AMSCD_{cifid}.cif', cifid)
-                    config['zip_link'] = (f'AMSCD_{cifid}_fdmnes.zip', cifid,
-                                          absorber, edge, cluster_size, with_h, 'fdmnes', optimize, green)
+                config['zip_link'] = (zipname, cifid, absorber, edge,
+                                      cluster_size, with_h, 'fdmnes', optimize, green)
                 config['out_links'] = {}
                 out = struct2fdmnes(config['ciftext'], absorber=absorber,
                                     radius=float(cluster_size), edge=edge,
@@ -270,6 +274,14 @@ def zipfile(cifid=None, absorber=None, edge='K', cluster_size=7.0,
     if len(stoich) != 1:
         flash(f"could not parse absorber: '{absorber}' for CIF {cifid}  {stoich}")
         return
+
+    try:
+        xcifid = int(cifid)
+        ciffile = f'AMSCD_{cifid}.cif'
+    except ValueError:  #: name of an uploaded CIF file
+        xcifid = None
+        ciffile = cifid
+
     absorber = list(stoich.keys())[0]
     if with_h in  ('1', 'on', 'True', 1, True):
         with_h = 1
@@ -281,12 +293,12 @@ def zipfile(cifid=None, absorber=None, edge='K', cluster_size=7.0,
     tfolder = Path(tempfile.gettempdir())
     tfile = random_string() + '.zip'
     zfile = ZipFile(Path(tfolder, tfile), mode='w')
-    zfile.writestr(f'AMSCD_{cifid}.cif', config['ciftext'])
+    zfile.writestr(ciffile, config['ciftext'])
     if form =='feff':
         for slabel, sindex in config['all_sites'][absorber].items():
             oname = f'feff_{cifid}_{absorber}{sindex}_{edge}.inp'
             result = cif2feffinp(config['ciftext'], absorber, edge=edge,
-                                    cluster_size=float(cluster_size), cifid=int(cifid),
+                                    cluster_size=float(cluster_size), cifid=xcifid,
                                  with_h=with_h, absorber_site=int(sindex))
             zfile.writestr(oname, result)
     elif form == 'fdmnes':
@@ -294,10 +306,14 @@ def zipfile(cifid=None, absorber=None, edge='K', cluster_size=7.0,
             optimize = 1
         else:
             optimize = 0
+        if green in ('1', 'on', 'True', 1, True):
+            green = 1
+        else:
+            green = 0
         out = struct2fdmnes(config['ciftext'], absorber=absorber,
                             radius=float(cluster_size), edge=edge,
-                            filename=f'AMSCD_{cifid}.cif', optimize=bool(optimize),
-                            green=bool(green) if green else False)
+                            filename=ciffile, optimize=bool(optimize),
+                            green=bool(green))
         for key, val in out.items():
             zfile.writestr(key, val)
     zfile.close()
@@ -338,8 +354,8 @@ def output(cifid=None, absorber=None, site=1, edge='K', cluster_size=7.0,
                     cluster_size=float(cluster_size), cifid=xcifid,
                     with_h=with_h, absorber_site=int(site))
     elif form == 'fdmnes':
-        xcifid = cifid.replace('.', '_')
-        oname = f'AMSCD_{xcifid}.cif'
+        #: same names as in the page and in the zip file
+        oname = cifid if xcifid is None else f'AMSCD_{cifid}.cif'
         out = struct2fdmnes(config['ciftext'], absorber=absorber,
                             radius=float(cluster_size), edge=edge,
                             filename=oname, optimize=bool(optimize),

@@ -47,6 +47,7 @@ def isAMCSD(dbname):
     """
     _tables = ('cif', 'elements', 'spacegroups')
     result = False
+    engine = None
     try:
         engine = make_engine(dbname)
         meta = MetaData()
@@ -54,6 +55,9 @@ def isAMCSD(dbname):
         result = all([t in meta.tables for t in _tables])
     except:
         pass
+    finally:
+        if engine is not None:
+            engine.dispose()  # close the file, it may be moved afterwards
     return result
 
 

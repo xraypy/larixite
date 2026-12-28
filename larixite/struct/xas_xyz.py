@@ -7,6 +7,7 @@ Specialize XasStructure to handle structures from XYZ files
 """
 
 from dataclasses import dataclass
+from pymatgen.core import Molecule
 from larixite.struct.xas import XasStructure
 from larixite.utils import get_logger
 
@@ -18,6 +19,14 @@ class XasStructureXyz(XasStructure):
     @property
     def struct(self):
         return self.molecule
+
+    def _set_struct(self, obj: Molecule) -> None:
+        from larixite.struct import mol2struct  #: avoid circular import
+
+        if not isinstance(obj, Molecule):
+            raise TypeError(f"[{self.label}] expected a Molecule, got {type(obj)}")
+        self.molecule = obj
+        self.structure = mol2struct(obj)
 
     @property
     def sga(self):

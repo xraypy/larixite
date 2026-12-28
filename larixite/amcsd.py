@@ -1297,7 +1297,43 @@ class AMCSD():
         self.update(ctab, whereclause=(ctab.c.id == cifid), hkls=packed_hkls)
         return packed_hkls
 
-def get_amcsd(download_full=True, timeout=30):
+def _download_amcsd(dbfull: str, timeout: float = 30) -> bool:
+    """download the full AMCSD database to `dbfull`, trying all the sources
+
+    The content is written to a temporary file, moved to `dbfull` only if it
+    is a valid AMCSD database. An existing `dbfull` is kept as `dbfull.invalid`.
+
+    Returns:
+        whether a valid database was downloaded
+    """
+    requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+    t0 = time.time()
+    dbtemp = f"{dbfull}.{os.getpid()}.tmp"
+    try:
+        for src in SOURCE_URLS:
+            url = f"{src:s}/{AMCSD_FULL:s}"
+            try:
+                req = requests.get(url, verify=True, timeout=timeout)
+            except Exception:
+                continue
+            if req.status_code != 200:
+                continue
+            with open(dbtemp, 'wb') as fh:
+                fh.write(req.content)
+            if not isAMCSD(dbtemp):
+                print(f"{url} did not return a valid AMCSD database")
+                continue
+            if os.path.exists(dbfull):
+                os.replace(dbfull, f"{dbfull}.invalid")
+            os.replace(dbtemp, dbfull)
+            print(f"Downloaded {url} to {dbfull}: {(time.time()-t0):.2f} sec")
+            return True
+    finally:
+        if os.path.exists(dbtemp):
+            os.remove(dbtemp)
+    return False
+
+def get_amcsd(download_full: bool = True, timeout: float = 30) -> AMCSD:
     """return instance of the AMCSD CIF Database
 
     Returns:
@@ -1314,28 +1350,13 @@ def get_amcsd(download_full=True, timeout=30):
 
     dbfull = os.path.join(user_folder, AMCSD_FULL)
     if os.path.exists(dbfull):
-        _CIFDB = AMCSD(dbfull)
-        return _CIFDB
-    t0 = time.time()
-    if download_full:
-        downloaded = False
-        requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
-        for src in SOURCE_URLS:
-            url = f"{src:s}/{AMCSD_FULL:s}"
-            try:
-                req = requests.get(url, verify=True, timeout=timeout)
-                downloaded  = (req.status_code == 200)
-            except Exception:
-                downloaded = False
-            if downloaded:
-                break
-        if downloaded:
-            with open(dbfull, 'wb') as fh:
-                fh.write(req.content)
-            print(f"Downloaded {url} to {dbfull}: {(time.time()-t0):.2f} sec")
-            time.sleep(0.25)
+        if isAMCSD(dbfull):
             _CIFDB = AMCSD(dbfull)
             return _CIFDB
+        print(f"{dbfull} is not a valid AMCSD database")
+    if download_full and _download_amcsd(dbfull, timeout=timeout):
+        _CIFDB = AMCSD(dbfull)
+        return _CIFDB
     # download of full db must have failed, fallback to trimmed
     return AMCSD()
 
